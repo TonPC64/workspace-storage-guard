@@ -2,11 +2,14 @@
 """Scan workspace storage and reclaim allowlisted generated output when disk space is low."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -14,6 +17,14 @@ import time
 
 GIB = 1024 ** 3
 RECOVERY_TIMEOUT = 240
+HOOK_CHECK_INTERVAL = 10
+CACHE_COMMANDS = {
+    "go-build": ("go", "clean", "-cache"),
+    "npm": ("npm", "cache", "clean", "--force"),
+    "pnpm-store": ("pnpm", "store", "prune"),
+    "pip": ("pip3", "cache", "purge"),
+    "homebrew": ("brew", "cleanup", "-s", "--prune=7"),
+}
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / (
     "workspace-storage-guard/config.json"
 )
@@ -63,12 +74,122 @@ def read_config(path):
     cargo = Path(data["cargo"]).expanduser() if "cargo" in data else None
     if cargo is not None and not cargo.is_absolute():
         raise GuardError("Set cargo to an absolute executable path.")
-    return workspace, minimum * GIB, target * GIB, projects, cargo, generated
+    if data.get("hook_mode", "advisory") not in ("advisory", "enforce"):
+        raise GuardError("Set hook_mode to advisory or enforce.")
+    memory_limit = data.get("max_mem_used_pct")
+    if memory_limit is not None and (type(memory_limit) is not int or not 1 <= memory_limit <= 100):
+        raise GuardError("Set max_mem_used_pct to an integer from 1 to 100.")
+    cooldown = data.get("notify_cooldown_min", 30)
+    if type(data.get("notify", False)) is not bool or type(cooldown) is not int or cooldown < 1:
+        raise GuardError("Set notify to a boolean and notify_cooldown_min to a positive integer.")
+    caches = data.get("cache_cleanup", [])
+    if not isinstance(caches, list) or any(
+        not isinstance(name, str) or name not in (*CACHE_COMMANDS, "xcode-derived-data") for name in caches
+    ):
+        raise GuardError("List supported cache names in a cache_cleanup JSON array.")
+    containers = data.get("containers", {})
+    if not isinstance(containers, dict) or any(
+        key not in ("enabled", "prune_stopped") or type(value) is not bool
+        for key, value in containers.items()
+    ):
+        raise GuardError("Set containers.enabled and containers.prune_stopped to booleans.")
+    return workspace, minimum * GIB, target * GIB, projects, cargo, generated, data
 
 
 def free_bytes(workspace):
     volume = os.statvfs(workspace)
     return volume.f_bavail * volume.f_frsize
+
+
+def memory_used_pct():
+    try:
+        if sys.platform == "darwin":
+            value = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"],
+                                            text=True, stderr=subprocess.DEVNULL, timeout=1)
+            free = int(value)
+            return 100 - free if 0 <= free <= 100 else None
+        if sys.platform.startswith("linux"):
+            values = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(value.split()[0])
+            total, available = values["MemTotal"], values["MemAvailable"]
+            if 0 <= available <= total and total > 0:
+                return (total - available) * 100 // total
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
+        pass
+    return None
+
+
+def memory_message(limit, *, status=False, show_processes=True):
+    if limit is None:
+        return ""
+    used = memory_used_pct()
+    if used is None:
+        return "Memory usage is unavailable." if status else ""
+    if used <= limit:
+        return f"Memory use is {used}% (warning above {limit}%)." if status else ""
+    warning = f"Memory use is high ({used}%, threshold {limit}%). Avoid parallel builds and starting containers."
+    if not show_processes:
+        return warning
+    try:
+        listing = subprocess.check_output(["ps", "-axo", "rss=,comm="], text=True, timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        return warning
+    processes = []
+    for line in listing.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdecimal():
+            name = re.sub(r"[^\w. +()-]", "?", Path(parts[1]).name)[:80]
+            processes.append((int(parts[0]), name))
+    if processes:
+        largest = ", ".join(f"{name} ({rss / 1024:.0f} MiB)" for rss, name in sorted(processes, reverse=True)[:5])
+        return f"{warning} Largest by RSS: {largest}."
+    return warning
+
+
+@contextmanager
+def due(path, seconds):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+            return
+        previous = os.fstat(fd)
+        fresh = previous.st_size and 0 <= time.time() - previous.st_mtime < seconds
+        yield None if fresh else fd
+    finally:
+        os.close(fd)
+
+
+def notify_background(path, workspace, minimum, data):
+    if not data.get("notify", False):
+        return
+    with due(path.with_name("notification.lock"), data.get("notify_cooldown_min", 30) * 60) as fd:
+        if fd is None:
+            return
+        free = free_bytes(workspace)
+        disk = f"Workspace volume has {free / GIB:.1f} GiB free." if free < minimum else ""
+        memory = memory_message(data.get("max_mem_used_pct"), show_processes=False)
+        message = " ".join(filter(None, (disk, memory)))
+        if not message:
+            return
+        if sys.platform == "darwin":
+            command = ["/usr/bin/osascript", "-e", "on run argv", "-e",
+                       'display notification (item 1 of argv) with title "Workspace Storage Guard"',
+                       "-e", "end run", message]
+        elif sys.platform.startswith("linux"):
+            command = ["notify-send", "Workspace Storage Guard", message]
+        else:
+            return
+        try:
+            subprocess.run(command, check=True, timeout=5, capture_output=True)
+            os.pwrite(fd, b"\n", 0)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Workspace storage guard notification: {error}", file=sys.stderr)
 
 
 def cargo_busy():
@@ -148,7 +269,178 @@ def clean_generated(directory, filesystem, deadline):
                    timeout=max(0, deadline - time.monotonic()))
 
 
-def recover(path, workspace, minimum, target, projects, cargo, background, generated=(), *, force=False):
+def run_local(command, deadline, *, limit=8, cwd="/", env=None):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GuardError("Cleanup reached its time limit. Retry to continue.")
+    return subprocess.check_output(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, text=True,
+                                   errors="replace", stderr=subprocess.PIPE, timeout=min(remaining, limit))
+
+
+def clean_cache(name, filesystem, deadline):
+    if name in CACHE_COMMANDS:
+        tool, *args = CACHE_COMMANDS[name]
+        executable = shutil.which(tool)
+        if executable:
+            run_local([executable, *args], deadline, limit=30, cwd=Path.home(),
+                      env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1"))
+        return
+
+    if sys.platform != "darwin":
+        return
+    directory = Path.home().resolve() / "Library/Developer/Xcode/DerivedData"
+    if directory.resolve() != directory or not directory.is_dir():
+        return
+    info = directory.stat()
+    if info.st_dev != filesystem or info.st_uid != os.getuid():
+        return
+    busy = subprocess.run(["pgrep", "-x", "Xcode|xcodebuild|XCBBuildService|swift-build|swift-frontend"],
+                          stdout=subprocess.DEVNULL, timeout=min(5, max(0, deadline - time.monotonic())))
+    if busy.returncode != 1:
+        raise GuardError("Could not confirm that Xcode and Swift builds are idle.")
+    find = ["find", "-P", str(directory), "-xdev"]
+    keep = run_local([*find, "(", "-iname", ".git", "-o", "!", "-uid", str(os.getuid()),
+                      "-o", "-mmin", "-1440", ")", "-print", "-quit"], deadline, limit=30)
+    if keep:
+        raise GuardError("DerivedData contains Git metadata, foreign-owned files, or recent changes.")
+    # shortcut: a build can start after the checks, coordinate builds if this becomes frequent.
+    run_local([*find, "-depth", "-mindepth", "1", "-delete"], deadline, limit=30)
+
+
+def local_docker(deadline):
+    # A host override can route requests independently of the context metadata.
+    docker = shutil.which("docker")
+    if not docker or os.environ.get("DOCKER_HOST"):
+        return None
+    try:
+        context = run_local([docker, "context", "show"], deadline).strip()
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", context):
+            return None
+        endpoint = run_local([docker, "context", "inspect", "--format",
+                              "{{.Endpoints.docker.Host}}", context], deadline).strip()
+        if not endpoint.startswith("unix:///"):
+            return None
+        socket = Path(endpoint.removeprefix("unix://")).resolve(strict=True)
+        if not stat.S_ISSOCK(socket.stat().st_mode):
+            return None
+    except (OSError, GuardError, subprocess.SubprocessError):
+        return None
+    vm = []
+    restart = ""
+    if sys.platform == "darwin":
+        home = Path.home().resolve()
+        if socket == home / ".rd/docker.sock":
+            rdctl = shutil.which("rdctl")
+            if rdctl:
+                vm = [rdctl, "shell"]
+                restart = "Rancher Desktop"
+        profile = "default" if context == "colima" else context.removeprefix("colima-")
+        if (context == "colima" or context.startswith("colima-")) and re.fullmatch(r"[a-zA-Z0-9][\w.-]*", profile):
+            colima = shutil.which("colima")
+            if colima and socket == home / ".colima" / profile / "docker.sock":
+                vm = [colima, "--profile", profile, "ssh", "--"]
+                restart = "Colima"
+    # Use the inspected local socket even if the context is switched or edited mid-run.
+    return [docker, "--host", f"unix://{socket}"], vm, restart
+
+
+def docker_data_root(docker, deadline):
+    try:
+        root = run_local([*docker, "info", "--format", "{{.DockerRootDir}}"], deadline).strip()
+        if re.fullmatch(r"/[a-zA-Z0-9._/-]+", root) and ".." not in Path(root).parts:
+            return root
+    except (OSError, GuardError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def vm_mount(vm, data_root, deadline):
+    try:
+        output = run_local([*vm, "findmnt", "--json", "--target", data_root,
+                            "--output", "TARGET,FSTYPE,VFS-OPTIONS,FS-OPTIONS"], deadline)
+        mount, = json.loads(output)["filesystems"]
+        target = mount["target"]
+        vfs = set(mount["vfs-options"].split(","))
+        options = vfs | set(mount["fs-options"].split(","))
+        if re.fullmatch(r"/[a-zA-Z0-9._/-]*", target) and ".." not in Path(target).parts:
+            read_only = bool(options & {"ro", "emergency_ro"})
+            return target, read_only, not read_only and "rw" in vfs and mount["fstype"] == "ext4"
+    except (OSError, GuardError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def container_mount(vm, root, deadline):
+    if root:
+        return vm_mount(vm, root, deadline)
+    return vm_mount(vm, "/var/lib/docker", deadline) or vm_mount(vm, "/var/lib", deadline)
+
+
+def read_only_vm(restart):
+    return f"Container VM disk is read-only. Free host space, then restart {restart}."
+
+
+def container_status(runtime, deadline):
+    docker, vm, restart = runtime
+    if vm:
+        mount = container_mount(vm, docker_data_root(docker, deadline), deadline)
+        if mount:
+            target, read_only, _ = mount
+            state = read_only_vm(restart) if read_only else "Container VM data mount is writable."
+            try:
+                output = run_local([*vm, "df", "-Pk", "--", target], deadline)
+                _, size, used, _, percent, *_ = output.splitlines()[-1].split()
+                return f"Container VM disk uses {int(used) / 1024**2:.1f} of {int(size) / 1024**2:.1f} GiB ({percent}). {state}"
+            except (OSError, GuardError, subprocess.SubprocessError, ValueError, IndexError):
+                return state
+    try:
+        output = run_local([*docker, "system", "df"], deadline)
+        return f"Docker storage usage (VM mount state unavailable):\n{output.rstrip()}"
+    except (OSError, GuardError, subprocess.SubprocessError):
+        return ""
+
+
+def clean_containers(workspace, target, settings, deadline):
+    runtime = local_docker(deadline)
+    if not runtime:
+        return []
+    docker, vm, restart = runtime
+    root = docker_data_root(docker, deadline)
+    if vm:
+        mount = container_mount(vm, root, deadline)
+        if mount and mount[1]:
+            return [read_only_vm(restart)]
+        if root and not mount:
+            return [f"Could not verify the {restart} container data mount. Container cleanup skipped."]
+    if not root:
+        return []
+
+    prunes = []
+    if settings.get("prune_stopped"):
+        prunes.append(("container", "prune", "-f", "--filter", "until=24h"))
+    prunes.extend([("image", "prune", "-f"), ("builder", "prune", "-f")])
+    failures = []
+    for command in prunes:
+        if free_bytes(workspace) >= target or time.monotonic() >= deadline:
+            return failures
+        try:
+            run_local([*docker, *command], deadline, limit=30)
+        except (OSError, GuardError, subprocess.SubprocessError):
+            failures.append(f"Docker {command[0]} prune failed. Check the Docker daemon.")
+    if vm and free_bytes(workspace) < target:
+        current = vm_mount(vm, root, deadline)
+        if current and current[1]:
+            failures.append(read_only_vm(restart))
+        elif current and current == mount and current[2]:
+            try:
+                run_local([*vm, "sudo", "-n", "fstrim", "-v", "--", current[0]], deadline, limit=30)
+            except (OSError, GuardError, subprocess.SubprocessError):
+                failures.append(f"{restart} could not trim its container data mount.")
+    return failures
+
+
+def recover(path, workspace, minimum, target, projects, cargo, background, generated=(), *,
+            force=False, data=None):
     if background and free_bytes(workspace) >= minimum:
         return ""
 
@@ -224,6 +516,19 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
             except (GuardError, OSError, subprocess.SubprocessError) as error:
                 failures.append(f"{relative}: {error}")
 
+        settings = data or {}
+        for name in dict.fromkeys(settings.get("cache_cleanup", [])):
+            if free_bytes(workspace) >= target or time.monotonic() >= deadline:
+                break
+            try:
+                clean_cache(name, filesystem, deadline)
+            except (GuardError, OSError, subprocess.SubprocessError) as error:
+                details = getattr(error, "stderr", None) or str(error)
+                failures.append(f"{name}: {details.strip()[-400:]}")
+        containers = settings.get("containers", {})
+        if containers.get("enabled") and free_bytes(workspace) < target and time.monotonic() < deadline:
+            failures.extend(clean_containers(workspace, target, containers, deadline))
+
         after = free_bytes(workspace)
         if after < minimum:
             details = " ".join(failures) or "Run storage_guard.py scan to review workspace usage."
@@ -246,6 +551,53 @@ def reply(mode, client, error, message):
     if message:
         print(message, file=sys.stderr if error else sys.stdout)
     return 2 if error else 0
+
+
+def status_summary(free, minimum, target):
+    return (f"{free / GIB:.1f} GiB free. "
+            f"Cleanup starts below {minimum // GIB} GiB and aims for {target // GIB} GiB.")
+
+
+def hook_context(client, event, message):
+    if not message:
+        return
+    if client in ("claude", "codex"):
+        payload = {"hookEventName": "SessionStart" if event == "session-start" else "PreToolUse",
+                   "additionalContext": message}
+        print(json.dumps({"hookSpecificOutput": payload}))
+    elif client == "copilot" and event in ("session-start", "post-tool"):
+        print(json.dumps({"additionalContext": message}))
+    elif client == "hermes" and event == "model":
+        print(json.dumps({"context": message}))
+    else:
+        print(message, file=sys.stderr)
+
+
+def advisory_hook(path, workspace, minimum, target, data, event, client):
+    first_status = event == "session-start"
+    check_file = f"hook-{event}.lock"
+    with due(path.with_name(check_file), 0 if first_status else HOOK_CHECK_INTERVAL) as fd:
+        if fd is None:
+            return
+        free = free_bytes(workspace)
+        disk = status_summary(free, minimum, target) if first_status else ""
+        if free < minimum:
+            disk = (f"Disk space is low ({free / GIB:.1f} GiB free). "
+                    "Avoid large downloads, builds, and installs until space recovers.")
+            with due(path.with_name("cleanup-request.lock"), HOOK_CHECK_INTERVAL) as request:
+                if request is not None:
+                    try:
+                        subprocess.Popen(
+                            [sys.executable, str(Path(__file__).resolve()), "--config", str(path), "background"],
+                            cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True,
+                        )
+                        os.pwrite(request, b"\n", 0)
+                    except OSError as error:
+                        print(f"Workspace storage guard: {error}", file=sys.stderr)
+        memory = memory_message(data.get("max_mem_used_pct"), status=first_status)
+        hook_context(client, event, " ".join(filter(None, (disk, memory))))
+        os.pwrite(fd, b"\n", 0)
 
 
 def storage_tool_call(client):
@@ -276,25 +628,48 @@ def main():
     manual.add_argument("--force", action="store_true", help="clean all eligible paths regardless of free space")
     hook = commands.add_parser("hook")
     hook.add_argument("client", choices=("claude", "codex", "copilot", "hermes"))
+    hook.add_argument("--event", choices=("tool", "session-start", "post-tool", "model"), default="tool")
     args = parser.parse_args()
     client = getattr(args, "client", None)
-    if args.mode == "hook" and storage_tool_call(client):
+    if args.mode == "hook" and args.event == "tool" and storage_tool_call(client):
         return 0
+    path = args.config.expanduser().absolute()
+    enforce = False
     try:
-        workspace, minimum, target, projects, cargo, generated = read_config(args.config)
+        workspace, minimum, target, projects, cargo, generated, data = read_config(path)
         if args.mode == "status":
-            message = (
-                f"{free_bytes(workspace) / GIB:.1f} GiB free. "
-                f"Cleanup starts below {minimum // GIB} GiB and aims for {target // GIB} GiB."
-            )
+            containers = ""
+            if data.get("containers", {}).get("enabled"):
+                deadline = time.monotonic() + 20
+                runtime = local_docker(deadline)
+                if runtime:
+                    containers = container_status(runtime, deadline)
+            message = "\n".join(filter(None, (
+                status_summary(free_bytes(workspace), minimum, target),
+                memory_message(data.get("max_mem_used_pct"), status=True),
+                containers,
+            )))
         elif args.mode == "scan":
             message = f"{free_bytes(workspace) / GIB:.1f} GiB free on the workspace volume.\n{scan(workspace)}"
+        elif args.mode == "hook" and (args.event != "tool" or data.get("hook_mode") != "enforce"):
+            advisory_hook(path, workspace, minimum, target, data, args.event, client)
+            return 0
         else:
-            message = recover(
-                args.config, workspace, minimum, target, projects, cargo, args.mode == "background", generated,
-                force=getattr(args, "force", False),
-            )
-    except (GuardError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as err:
+            enforce = args.mode == "hook"
+            background = args.mode == "background"
+            try:
+                message = recover(path, workspace, minimum, target, projects, cargo, background, generated,
+                                  force=getattr(args, "force", False), data=data)
+            finally:
+                if background:
+                    try:
+                        notify_background(path, workspace, minimum, data)
+                    except OSError as err:
+                        print(f"Workspace storage guard notification: {err}", file=sys.stderr)
+    except (GuardError, KeyError, OSError, RecursionError, TypeError, ValueError, subprocess.SubprocessError) as err:
+        if args.mode == "hook" and not enforce:
+            print(f"Workspace storage guard: {err}", file=sys.stderr)
+            return 0
         return reply(args.mode, client, True, f"Workspace storage guard: {err}")
     return reply(args.mode, client, False, message)
 

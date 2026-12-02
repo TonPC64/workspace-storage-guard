@@ -3,7 +3,7 @@
 ## Quick start with MCP
 
 1. Set the workspace, free-space thresholds, and cleanup allowlists in your local config. [Config setup](setup.md#create-a-local-config)
-2. Register the MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. Your client launches the server over stdio from the GitHub release. [Client registration commands](setup.md#run-with-uvx) · [Switch an existing registration](setup.md#switch-an-existing-registration-to-uvx)
+2. Register the MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. Your client installs the public PyPI package and launches it over stdio. [Client registration commands](setup.md#run-with-uvx) · [Switch an existing registration](setup.md#switch-an-existing-registration-to-uvx)
 3. Start a new agent session and paste the `storage_status` prompt below. The reply should show the free space and both cleanup thresholds.
 
 The terminal examples below run from the repository root and use your default config. For a config at a different path, put `--config /path/to/config.json` before the subcommand.
@@ -12,7 +12,7 @@ The terminal examples below run from the repository root and use your default co
 
 > Call `storage_status` on `workspace-storage-guard` and show my free space, cleanup threshold, and cleanup target.
 
-The reading covers the volume that holds your configured workspace. To check it from the terminal, run the following command.
+The disk reading covers the volume that holds your configured workspace. If you enable memory checks, high-memory warnings include local process names and resident sizes. If you enable container checks, status also reports available Docker storage data.
 
 ```sh
 python3 storage_guard.py status
@@ -48,7 +48,24 @@ Review your allowlists first. Forced cleanup can remove every eligible directory
 python3 storage_guard.py guard --force
 ```
 
-Forced cleanup still uses the cleanup lock and the same eligibility checks. Scheduled runs and hooks use the configured thresholds. If the guard hook blocks regular agent calls because the volume is still below the minimum, use the three MCP storage tools to inspect or reclaim space.
+Forced cleanup still uses the cleanup lock and the same eligibility checks. The free-space target still applies to global caches and container cleanup. With `"hook_mode": "enforce"`, use the three MCP storage tools if the pre-tool hook blocks regular agent calls below the minimum.
+
+## Optional cleanup outside the workspace
+
+When workspace cleanup leaves the host below the target, the guard tries the names in `cache_cleanup` in order. It skips missing commands and gives each action a time limit. Caches may have to be rebuilt or downloaded the next time you use the tool.
+
+| Name | Action |
+| --- | --- |
+| `go-build` | Run `go clean -cache`. |
+| `npm` | Run `npm cache clean --force`. |
+| `pnpm-store` | Run `pnpm store prune` to remove unreferenced packages. |
+| `pip` | Run `pip3 cache purge`. |
+| `homebrew` | Run `brew cleanup -s --prune=7`. Homebrew can also remove old installed versions. |
+| `xcode-derived-data` | Clear the standard `~/Library/Developer/Xcode/DerivedData` cache on the workspace volume after Xcode and Swift builds exit and its contents have gone 24 hours without changes. Simulator devices are preserved. |
+
+With `containers.enabled`, the guard inspects the active Docker context and uses its verified Unix socket. A stopped daemon, a remote context, or a `DOCKER_HOST` override is skipped. After workspace and cache cleanup, the guard can prune dangling images and unused build cache. With `containers.prune_stopped`, it also prunes stopped containers created more than 24 hours ago, discarding their writable layers. Docker volumes are preserved.
+
+Rancher Desktop in Docker mode and Colima with standard Docker socket paths support guest filesystem usage and read-only checks. After pruning, the guard can issue `fstrim` on a verified writable ext4 data mount. If the VM disk is read-only, free space on the host and restart the VM before retrying. Docker Desktop, OrbStack, and other local Docker setups use Docker's usage summary and the runtime's own host space reclamation.
 
 ## Check why a directory was skipped
 

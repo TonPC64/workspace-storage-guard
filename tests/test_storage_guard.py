@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -170,6 +171,11 @@ class StorageGuardTest(unittest.TestCase):
                     self.assertEqual(err.getvalue().strip(), "Low space")
 
     def test_hooks_let_storage_tools_run_when_guard_would_block(self):
+        minimum = guard.free_bytes(self.root) // guard.GIB + 1
+        self.config.write_text(json.dumps({
+            "workspace": str(self.root), "min_free_gib": minimum, "target_free_gib": minimum,
+            "hook_mode": "enforce",
+        }))
         for client, key, prefix in (
             ("claude", "tool_name", "mcp__workspace-storage-guard__"),
             ("codex", "tool_name", "mcp__workspace-storage-guard__"),
@@ -189,6 +195,177 @@ class StorageGuardTest(unittest.TestCase):
                     self.assertEqual(json.loads(reply.stdout)["permissionDecision"], "deny")
                 else:
                     self.assertEqual(reply.returncode, 2)
+
+    def test_invalid_config_does_not_deny_tool_calls(self):
+        for client in ("claude", "codex", "hermes", "copilot"):
+            command = [sys.executable, str(Path(guard.__file__).resolve()),
+                       "--config", str(self.config), "hook", client]
+            result = subprocess.run(command, input="{}", text=True, capture_output=True, check=True)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("Workspace storage guard:", result.stderr)
+
+    def test_advisory_hook_warns_and_starts_one_detached_cleanup(self):
+        with patch.object(guard, "free_bytes", return_value=guard.GIB) as free, \
+                patch.object(guard.subprocess, "Popen") as start, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            for _ in range(2):
+                guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, {}, "tool", "codex")
+        output = json.loads(out.getvalue())["hookSpecificOutput"]
+        self.assertIn("Disk space is low (1.0 GiB free)", output["additionalContext"])
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[0][-1], "background")
+        self.assertTrue(start.call_args.kwargs["start_new_session"])
+        free.assert_called_once_with(self.root)
+
+    def test_session_start_includes_status_with_an_enforcing_config(self):
+        with patch.object(guard, "free_bytes", return_value=4 * guard.GIB), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB,
+                                {"hook_mode": "enforce"}, "session-start", "copilot")
+        self.assertIn("Cleanup starts below 2 GiB", json.loads(out.getvalue())["additionalContext"])
+
+    def test_memory_warning_lists_process_names_by_resident_size(self):
+        with patch.object(guard, "memory_used_pct", return_value=91), \
+                patch.object(guard.subprocess, "check_output", return_value="1024 /first/small\n2048 /second/large\n"):
+            message = guard.memory_message(85)
+            self.assertIn("large (2 MiB), small (1 MiB)", message)
+            self.assertNotIn("/second/", message)
+            self.assertEqual(guard.memory_message(95), "")
+
+    def test_background_notification_is_rate_limited(self):
+        data = {"notify": True, "notify_cooldown_min": 30}
+        with patch.object(guard.sys, "platform", "linux"), \
+                patch.object(guard, "free_bytes", return_value=guard.GIB), \
+                patch.object(guard.subprocess, "run") as notify:
+            for _ in range(2):
+                guard.notify_background(self.config, self.root, 2 * guard.GIB, data)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[0][0], "notify-send")
+        self.assertIn("1.0 GiB free", notify.call_args.args[0][-1])
+
+    def test_optional_cleanup_config_rejects_unknown_actions(self):
+        data = {"workspace": str(self.root), "min_free_gib": 1, "target_free_gib": 2}
+        for settings in ({"cache_cleanup": ["everything"]}, {"containers": {"enabled": "yes"}},
+                         {"containers": {"prune_volumes": True}}):
+            with self.subTest(settings=settings):
+                self.config.write_text(json.dumps({**data, **settings}))
+                with self.assertRaises(guard.GuardError):
+                    guard.read_config(self.config)
+
+    def test_caches_run_after_workspace_cleanup_and_stop_at_target(self):
+        free = 1 * guard.GIB
+
+        def clean(name, filesystem, deadline):
+            nonlocal free
+            self.assertEqual(name, "npm")
+            generated.assert_called_once()
+            free = 3 * guard.GIB
+
+        settings = {"cache_cleanup": ["npm", "pip"], "containers": {"enabled": True}}
+        with patch.object(guard, "free_bytes", side_effect=lambda _: free), \
+                patch.object(guard, "clean_generated") as generated, \
+                patch.object(guard, "clean_cache", side_effect=clean) as cache, \
+                patch.object(guard, "clean_containers") as containers:
+            result = guard.recover(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, [],
+                                   None, False, [Path("generated")], data=settings)
+            cache.assert_called_once()
+            containers.assert_not_called()
+            guard.recover(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, [],
+                          None, False, force=True, data=settings)
+            cache.assert_called_once()
+            containers.assert_not_called()
+        self.assertIn("3.0 GiB afterward", result)
+
+    def test_missing_cache_tool_is_skipped(self):
+        with patch.object(guard.shutil, "which", return_value=None), \
+                patch.object(guard, "run_local") as run:
+            guard.clean_cache("npm", self.root.stat().st_dev, time.monotonic() + 30)
+        run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS DerivedData")
+    def test_xcode_cleanup_removes_only_stale_standard_cache_contents(self):
+        directory = self.root / "Library/Developer/Xcode/DerivedData"
+        directory.mkdir(parents=True)
+        (directory / "build").touch()
+        old = time.time() - 2 * 86400
+        filesystem = self.root.stat().st_dev
+        deadline = time.monotonic() + 30
+        original_run = subprocess.run
+
+        def run(command, **kwargs):
+            if command[0] == "pgrep":
+                return subprocess.CompletedProcess(command, 1)
+            return original_run(command, **kwargs)
+
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(guard.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(guard.GuardError, "recent changes"):
+                guard.clean_cache("xcode-derived-data", filesystem, deadline)
+            for path in (directory, directory / "build"):
+                os.utime(path, (old, old))
+            guard.clean_cache("xcode-derived-data", filesystem, deadline)
+        self.assertEqual(list(directory.iterdir()), [])
+
+    def test_docker_requires_a_unix_socket_and_pins_it(self):
+        deadline = time.monotonic() + 30
+        # Use a short path for macOS's Unix socket limit.
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as endpoint:
+            socket_path = Path(temp).resolve() / "docker.sock"
+            endpoint.bind(str(socket_path))
+            with patch.dict(os.environ, {"DOCKER_HOST": ""}), \
+                    patch.object(guard.shutil, "which", return_value="/bin/docker"), \
+                    patch.object(guard, "run_local", side_effect=["example", f"unix://{socket_path}"]):
+                docker, _, _ = guard.local_docker(deadline)
+            self.assertEqual(docker, ["/bin/docker", "--host", f"unix://{socket_path}"])
+        with patch.dict(os.environ, {"DOCKER_HOST": ""}), \
+                patch.object(guard.shutil, "which", return_value="/bin/docker"), \
+                patch.object(guard, "run_local", side_effect=["example", "ssh://example.test"]):
+            self.assertIsNone(guard.local_docker(deadline))
+
+    def test_container_status_reports_vm_usage_and_emergency_read_only(self):
+        runtime = (["docker"], ["rdctl", "shell"], "Rancher Desktop")
+        mount = {"filesystems": [{
+            "target": "/mnt/data", "fstype": "ext4", "vfs-options": "rw,relatime",
+            "fs-options": "rw,emergency_ro",
+        }]}
+        with patch.object(guard, "run_local", side_effect=[
+            subprocess.TimeoutExpired("docker", 1), json.dumps(mount),
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+            "/dev/vdb 4194304 2097152 2097152 50% /mnt/data",
+        ]):
+            result = guard.container_status(runtime, time.monotonic() + 30)
+        self.assertIn("2.0 of 4.0 GiB (50%)", result)
+        self.assertIn("read-only. Free host space, then restart Rancher Desktop.", result)
+
+    def test_container_cleanup_skips_prune_if_vm_is_read_only(self):
+        runtime = (["docker"], ["rdctl", "shell"], "Rancher Desktop")
+        with patch.object(guard, "local_docker", return_value=runtime), \
+                patch.object(guard, "docker_data_root", return_value="/var/lib/docker"), \
+                patch.object(guard, "vm_mount", return_value=("/mnt/data", True, False)), \
+                patch.object(guard, "run_local") as run:
+            result = guard.clean_containers(self.root, 3 * guard.GIB, {}, time.monotonic() + 30)
+        run.assert_not_called()
+        self.assertIn("read-only", result[0])
+
+    def test_container_cleanup_only_prunes_opted_in_resources_and_trims_verified_mount(self):
+        runtime = (["docker"], ["colima", "--profile", "dev", "ssh", "--"], "Colima")
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped), \
+                    patch.object(guard, "local_docker", return_value=runtime), \
+                    patch.object(guard, "docker_data_root", return_value="/var/lib/docker"), \
+                    patch.object(guard, "vm_mount", return_value=("/mnt/data", False, True)), \
+                    patch.object(guard, "free_bytes", return_value=guard.GIB), \
+                    patch.object(guard, "run_local") as run:
+                result = guard.clean_containers(self.root, 3 * guard.GIB, {"prune_stopped": stopped},
+                                                time.monotonic() + 30)
+            expected = [["docker", "container", "prune", "-f", "--filter", "until=24h"]] if stopped else []
+            expected.extend([
+                ["docker", "image", "prune", "-f"],
+                ["docker", "builder", "prune", "-f"],
+                [*runtime[1], "sudo", "-n", "fstrim", "-v", "--", "/mnt/data"],
+            ])
+            self.assertEqual([call.args[0] for call in run.call_args_list], expected)
+            self.assertEqual(result, [])
 
 
 if __name__ == "__main__":

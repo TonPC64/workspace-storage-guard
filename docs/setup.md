@@ -28,6 +28,20 @@ Verify that the guard reads your config and reports the volume's free space.
 python3 storage_guard.py --config "$guard_config" status
 ```
 
+### Enable optional checks and cleanup
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `hook_mode` | `"advisory"` | Schedules background cleanup when space is low and lets the tool call proceed. Use `"enforce"` to make pre-tool hooks wait for recovery and block the call if recovery fails. Config errors let the call proceed in either mode. |
+| `cache_cleanup` | `[]` | Lists global developer caches to clean after workspace cleanup, in the order given. |
+| `containers.enabled` | `false` | Adds local Docker storage to status and allows cleanup of dangling images and unused build cache under disk pressure. |
+| `containers.prune_stopped` | `false` | Also prunes stopped containers created more than 24 hours ago. This deletes their writable layers. |
+| `max_mem_used_pct` | `null` | Set an integer from 1 to 100 to warn when memory use exceeds that percentage. The guard reports the five largest processes by resident memory. |
+| `notify` | `false` | Sends a desktop notification when a background check finishes below the disk minimum or above the memory threshold. Requires a graphical user session and `notify-send` on Linux. |
+| `notify_cooldown_min` | `30` | Minimum time between desktop notifications. |
+
+The guard resolves optional command-line tools from its own `PATH`. If you use a scheduler, include the directories where you installed those tools in the scheduler's environment. [Cleanup scope and container support](usage.md#optional-cleanup-outside-the-workspace)
+
 ## Register the local MCP server
 
 ### Run with uvx
@@ -36,16 +50,16 @@ Install `uv` and create the local config above. For a new registration, run the 
 
 ```sh
 uvx_bin="$(command -v uvx)"
-guard_source='git+https://github.com/TonPC64/workspace-storage-guard.git@v0.1.0'
+guard_package='workspace-storage-guard@0.2.0'
 guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
 
-hermes mcp add workspace-storage-guard --command "$uvx_bin" --args --from "$guard_source" workspace-storage-guard --config "$guard_config"
-claude mcp add --scope user --transport stdio workspace-storage-guard -- "$uvx_bin" --from "$guard_source" workspace-storage-guard --config "$guard_config"
-copilot mcp add --timeout 300000 workspace-storage-guard -- "$uvx_bin" --from "$guard_source" workspace-storage-guard --config "$guard_config"
-codex mcp add workspace-storage-guard -- "$uvx_bin" --from "$guard_source" workspace-storage-guard --config "$guard_config"
+hermes mcp add workspace-storage-guard --command "$uvx_bin" --args "$guard_package" --config "$guard_config"
+claude mcp add --scope user --transport stdio workspace-storage-guard -- "$uvx_bin" "$guard_package" --config "$guard_config"
+copilot mcp add --timeout 300000 workspace-storage-guard -- "$uvx_bin" "$guard_package" --config "$guard_config"
+codex mcp add workspace-storage-guard -- "$uvx_bin" "$guard_package" --config "$guard_config"
 ```
 
-The first launch needs access to GitHub and PyPI to install the server and its dependencies. Hooks and the LaunchAgent use `storage_guard.py` from a checkout.
+The first launch needs access to public PyPI to install the server and its dependencies. Hooks and the LaunchAgent use `storage_guard.py` from a checkout.
 
 ### Switch an existing registration to uvx
 
@@ -58,13 +72,11 @@ Run `command -v uvx` to get the executable's absolute path. Find the existing `w
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` | `mcpServers.workspace-storage-guard` |
 | Codex | `~/.codex/config.toml` | `[mcp_servers.workspace-storage-guard]` |
 
-Set `command` to the absolute `uvx` path. In `args`, replace the path to `mcp_server.py` with the first three arguments below. Keep your existing `--config` path, tool selection, and timeouts. If your entry has no `--config` option, use just the first three arguments.
+Set `command` to the absolute `uvx` path. In `args`, replace the path to `mcp_server.py` or the Git-based package arguments with `workspace-storage-guard@0.2.0`. Keep your existing `--config` path, tool selection, and timeouts. You can omit `--config` when using the default config location.
 
 ```json
 [
-  "--from",
-  "git+https://github.com/TonPC64/workspace-storage-guard.git@v0.1.0",
-  "workspace-storage-guard",
+  "workspace-storage-guard@0.2.0",
   "--config",
   "/path/to/config.json"
 ]
@@ -106,17 +118,22 @@ Start a fresh agent session and ask the agent to call `storage_status` on `works
 
 Replace `/absolute/path/to/python3` and `/absolute/path/to/storage_guard.py` with your actual paths. Quote each path in the command if it contains spaces. Add `--config /absolute/path/to/config.json` before `hook` if the agent runs with a different config home. Merge the entries into existing settings and retain any current hooks.
 
+Advisory hooks check free space at most every ten seconds per event. When space is low, a hook requests detached cleanup and returns immediately. The session-start hooks report disk and optional memory status when a session starts. Enforcement applies to pre-tool hooks and can wait up to four minutes for cleanup.
+
 ### Hermes Agent
 
-Add the following to `~/.hermes/config.yaml`. Launch Hermes interactively and approve the displayed command. Run `hermes hooks test pre_tool_call --for-tool terminal` to exercise the hook.
+Add the following to `~/.hermes/config.yaml`. Approve both commands when Hermes prompts you. The `pre_llm_call` hook adds warnings to the model context. Run `hermes hooks test pre_tool_call --for-tool terminal` and `hermes hooks test pre_llm_call` to exercise the hooks.
 
 ```yaml
 hooks:
   pre_tool_call:
     - command: '/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook hermes'
       timeout: 300
-      fail_closed: true
+  pre_llm_call:
+    - command: '/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook hermes --event model'
 ```
+
+Leave Hermes's default fail-open hook behavior for advisory use. To make Hermes enforce recovery, use both `"hook_mode": "enforce"` in Storage Guard and `fail_closed: true` for the `pre_tool_call` entry.
 
 ### Claude Code
 
@@ -125,6 +142,9 @@ Merge into `~/.claude/settings.json` and start a fresh session. [Claude Code hoo
 ```json
 {
   "hooks": {
+    "SessionStart": [{
+      "hooks": [{"type": "command", "command": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook claude --event session-start", "timeout": 10}]
+    }],
     "PreToolUse": [{
       "hooks": [{"type": "command", "command": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook claude", "timeout": 300}]
     }]
@@ -134,13 +154,15 @@ Merge into `~/.claude/settings.json` and start a fresh session. [Claude Code hoo
 
 ### GitHub Copilot CLI
 
-Save as `~/.copilot/hooks/workspace-storage-guard.json` and start a fresh session. Run `copilot help hooks` to check the hook format for your version.
+Save as `~/.copilot/hooks/workspace-storage-guard.json` and start a fresh session. The pre-tool hook requests cleanup. Session-start and post-tool hooks add status or warnings to the model context. [Copilot hook reference](https://docs.github.com/en/copilot/reference/hooks-configuration)
 
 ```json
 {
   "version": 1,
   "hooks": {
-    "preToolUse": [{"type": "command", "bash": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook copilot", "timeoutSec": 300}]
+    "sessionStart": [{"type": "command", "bash": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook copilot --event session-start", "timeoutSec": 10}],
+    "preToolUse": [{"type": "command", "bash": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook copilot", "timeoutSec": 300}],
+    "postToolUse": [{"type": "command", "bash": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook copilot --event post-tool", "timeoutSec": 10}]
   }
 }
 ```
@@ -152,6 +174,9 @@ Merge into `~/.codex/hooks.json`. In a new Codex session, open `/hooks`, review 
 ```json
 {
   "hooks": {
+    "SessionStart": [{
+      "hooks": [{"type": "command", "command": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook codex --event session-start", "timeout": 10}]
+    }],
     "PreToolUse": [{
       "hooks": [{"type": "command", "command": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook codex", "timeout": 300}]
     }]
@@ -223,7 +248,7 @@ gh workflow run release.yml --ref main -f tag=v0.1.0
 After the workflow succeeds, check the package from the public index.
 
 ```sh
-uvx workspace-storage-guard@0.1.0 --help
+uvx workspace-storage-guard@0.2.0 --help
 ```
 
 [Astral guide to building and publishing a package](https://docs.astral.sh/uv/guides/package/#building-and-publishing-a-package)

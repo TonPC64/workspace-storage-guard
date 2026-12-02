@@ -19,10 +19,11 @@ from storage_guard import DEFAULT_CONFIG, MCP_SERVER, MCP_TOOLS
 
 GUARD = Path(__file__).resolve().with_name("storage_guard.py")
 TOOL_DESCRIPTIONS = {
-    "storage_status": "Report free space and cleanup thresholds for the workspace volume.",
+    "storage_status": "Report workspace free space and thresholds, plus memory and container usage when enabled.",
     "scan_storage": "Report the largest workspace directories, including their local paths.",
-    "restore_storage": "Clean configured generated files if space is low. Set force to true "
-                       "only when the user explicitly requests cleanup regardless of free space.",
+    "restore_storage": "Clean allowlisted workspace output, then any enabled developer caches and container "
+                       "resources while space is low. Set force to true only when the user explicitly requests "
+                       "workspace cleanup regardless of free space.",
 }
 
 
