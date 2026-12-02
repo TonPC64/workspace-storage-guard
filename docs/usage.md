@@ -1,12 +1,18 @@
 # Use Workspace Storage Guard
 
-Follow the [setup guide](setup.md) to configure the guard and register the MCP server.
+## Quick start with MCP
+
+1. Set the workspace, free-space thresholds, and cleanup allowlists in your local config. [Config setup](setup.md#create-a-local-config)
+2. Register the MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. Your client launches the server over stdio from the GitHub release. [Client registration commands](setup.md#run-with-uvx)
+3. Start a new agent session and paste the `storage_status` prompt below. The reply should show the free space and both cleanup thresholds.
+
+The terminal examples below run from the repository root and use your default config. For a config at a different path, put `--config /path/to/config.json` before the subcommand.
 
 ## Check free space
 
-In Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex, ask the agent to call `storage_status` on `workspace-storage-guard`. It reports free space on the volume that holds your workspace, the threshold that starts cleanup, and the cleanup target.
+> Call `storage_status` on `workspace-storage-guard` and show my free space, cleanup threshold, and cleanup target.
 
-From the repository root, run the equivalent terminal command.
+The reading covers the volume that holds your configured workspace. To check it from the terminal, run the following command.
 
 ```sh
 python3 storage_guard.py status
@@ -14,7 +20,9 @@ python3 storage_guard.py status
 
 ## Find large directories
 
-Ask the agent to run `scan_storage`. The tool reports up to 20 directories, ranked by disk usage, at most two levels below the workspace root. Totals include descendants. The output includes local paths, which your client may include in its history or send to its model provider. Use the terminal command to view those paths locally.
+> Call `scan_storage` on `workspace-storage-guard` and list the largest directories in my workspace.
+
+The tool reports up to 20 directories, ranked by disk usage, at most two levels below the workspace root. Totals include descendants. The output includes local paths, which your client may include in its history or send to its model provider. Use the terminal command to view those paths locally.
 
 ```sh
 python3 storage_guard.py scan
@@ -22,9 +30,19 @@ python3 storage_guard.py scan
 
 ## Reclaim storage
 
-Ask the agent to run `restore_storage` on `workspace-storage-guard`. When free space is below `min_free_gib`, the guard tries the Cargo allowlist first and then `disposable_paths`. It stops when it reaches `target_free_gib` or runs out of candidates. The terminal command is `python3 storage_guard.py guard`.
+> Call `restore_storage` on `workspace-storage-guard` with `{"force": false}` and report what it did. Then call `storage_status` to show how much space is free.
 
-Before forcing cleanup, review your allowlists. The guard can remove every eligible directory on them, so you may need to rebuild outputs or reinstall dependencies afterward. Ask the agent to call `restore_storage` with `{"force": true}` to clean up regardless of free space.
+When free space is below `min_free_gib`, the guard tries the Cargo allowlist first and then `disposable_paths`. It stops when it reaches `target_free_gib` or runs out of candidates.
+
+```sh
+python3 storage_guard.py guard
+```
+
+### Force cleanup
+
+Review your allowlists first. Forced cleanup can remove every eligible directory, so you may need to rebuild outputs or reinstall dependencies afterward.
+
+> Call `restore_storage` on `workspace-storage-guard` with `{"force": true}` to reclaim eligible generated files regardless of current free space.
 
 ```sh
 python3 storage_guard.py guard --force
