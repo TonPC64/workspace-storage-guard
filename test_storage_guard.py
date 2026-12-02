@@ -1,0 +1,105 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import storage_guard as guard
+
+
+class StorageGuardTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.config = self.root / "config.json"
+        self.project = self.root / "example"
+        self.debug = self.project / "target/debug"
+        self.debug.mkdir(parents=True)
+        (self.project / "target/CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n"
+        )
+        (self.project / "Cargo.toml").write_text(
+            '[package]\nname = "fixture"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+        (self.project / "src").mkdir()
+        (self.project / "src/lib.rs").write_text("pub fn fixture() {}\n")
+        (self.project / ".gitignore").write_text("/target/\n")
+        self.run_in_project("git", "init", "-q")
+
+    def run_in_project(self, *command, env=None):
+        return subprocess.run(command, cwd=self.project, env=env, check=True, capture_output=True)
+
+    def recover(self, cargo=None):
+        return guard.recover(self.config, self.root, 40 * guard.GIB, 60 * guard.GIB,
+                             [Path("example")], cargo, False)
+
+    def test_healthy_disk_skips_cleanup(self):
+        with patch.object(guard, "free_bytes", return_value=60 * guard.GIB):
+            self.assertEqual(self.recover(Path("/missing/cargo")), "")
+        self.assertTrue(self.debug.is_dir())
+
+    def test_tracks_and_symlinks_are_ineligible(self):
+        device = self.root.stat().st_dev
+        self.assertTrue(guard.eligible(self.project, device))
+        (self.debug / "keep").touch()
+        self.run_in_project("git", "add", "-f", "target/debug/keep")
+        with patch.dict(os.environ, {"GIT_INDEX_FILE": str(self.root / "alternate-index")}):
+            self.assertFalse(guard.eligible(self.project, device))
+        self.debug.rename(self.root / "outside")
+        self.debug.symlink_to(self.root / "outside", target_is_directory=True)
+        self.assertFalse(guard.eligible(self.project, device))
+
+    @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable")
+    def test_active_build_defers_and_reports_low_space(self):
+        with patch.object(guard, "free_bytes", return_value=30 * guard.GIB), \
+                patch.object(guard, "cargo_busy", return_value=True):
+            with self.assertRaisesRegex(guard.GuardError, "30.0 GiB free.*compiler process"):
+                self.recover()
+        self.assertTrue(self.debug.is_dir())
+
+    @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable")
+    def test_reclaims_only_debug_artifacts(self):
+        self.run_in_project("cargo", "generate-lockfile", "--offline")
+        self.run_in_project("cargo", "build", "--frozen", "--target-dir", "target")
+        (self.debug / "discard").touch()
+        alternate = self.root / "other output"
+        (alternate / "debug").mkdir(parents=True)
+        (alternate / "debug/keep").touch()
+        for sibling in ("release", "doc", "x86_64-test/debug"):
+            directory = self.project / "target" / sibling
+            directory.mkdir(parents=True)
+            (directory / "keep").touch()
+        before = self.run_in_project("git", "status", "--porcelain").stdout
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(alternate),
+                                     "CARGO_BUILD_BUILD_DIR": str(alternate)}), \
+                patch.object(guard, "free_bytes", side_effect=lambda _: (
+                    30 if self.debug.exists() else 65) * guard.GIB), \
+                patch.object(guard, "cargo_busy", return_value=False):
+            self.assertIn("65.0 GiB", self.recover())
+        self.assertFalse(self.debug.exists())
+        self.assertTrue((alternate / "debug/keep").is_file())
+        for sibling in ("release", "doc", "x86_64-test/debug"):
+            self.assertTrue((self.project / "target" / sibling / "keep").is_file())
+        self.assertEqual(before, self.run_in_project("git", "status", "--porcelain").stdout)
+
+    def test_hook_denial_formats(self):
+        for client in ("claude", "codex", "hermes", "copilot"):
+            with self.subTest(client=client), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                code = guard.reply("hook", client, True, "Low space")
+                if client == "copilot":
+                    self.assertEqual(code, 0)
+                    self.assertEqual(json.loads(out.getvalue())["permissionDecision"], "deny")
+                else:
+                    self.assertEqual(code, 2)
+                    self.assertEqual(err.getvalue().strip(), "Low space")
+
+
+if __name__ == "__main__":
+    unittest.main()

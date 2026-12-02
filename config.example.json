@@ -1,0 +1,6 @@
+{
+  "workspace": "~/workspace",
+  "min_free_gib": 40,
+  "target_free_gib": 60,
+  "cargo_projects": ["my-rust-project"]
+}
