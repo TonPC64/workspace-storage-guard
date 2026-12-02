@@ -169,6 +169,27 @@ class StorageGuardTest(unittest.TestCase):
                     self.assertEqual(code, 2)
                     self.assertEqual(err.getvalue().strip(), "Low space")
 
+    def test_hooks_let_storage_tools_run_when_guard_would_block(self):
+        for client, key, prefix in (
+            ("claude", "tool_name", "mcp__workspace-storage-guard__"),
+            ("codex", "tool_name", "mcp__workspace-storage-guard__"),
+            ("copilot", "toolName", "workspace-storage-guard-"),
+            ("hermes", "tool_name", "mcp__workspace_storage_guard__"),
+        ):
+            with self.subTest(client=client):
+                command = [sys.executable, str(Path(guard.__file__).resolve()),
+                           "--config", str(self.config), "hook", client]
+                for tool in ("storage_status", "scan_storage", "restore_storage"):
+                    reply = subprocess.run(command, input=json.dumps({key: prefix + tool}),
+                                           text=True, capture_output=True, check=True)
+                    self.assertEqual((reply.stdout, reply.stderr), ("", ""))
+                reply = subprocess.run(command, input=json.dumps({key: prefix + "other_tool"}),
+                                       text=True, capture_output=True)
+                if client == "copilot":
+                    self.assertEqual(json.loads(reply.stdout)["permissionDecision"], "deny")
+                else:
+                    self.assertEqual(reply.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

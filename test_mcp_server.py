@@ -1,0 +1,66 @@
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from storage_guard import GIB, free_bytes
+
+
+@unittest.skipUnless(find_spec("mcp_types") and shutil.which("lsof"), "MCP requirements and lsof required")
+class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio_tools_use_the_configured_workspace(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            if free_bytes(workspace) < GIB:
+                self.skipTest("Test needs 1 GiB free on the temporary volume")
+            subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+            (workspace / ".gitignore").write_text("/.cache/\n")
+            cache = workspace / ".cache"
+            cache.mkdir()
+            old = time.time() - 2 * 86400
+            os.utime(cache, (old, old))
+            config = workspace / "config.json"
+            config.write_text(json.dumps({
+                "workspace": str(workspace), "min_free_gib": 1, "target_free_gib": 1,
+                "disposable_paths": [".cache"],
+            }))
+            server = StdioServerParameters(command=sys.executable, args=[
+                str(Path(__file__).resolve().with_name("mcp_server.py")), "--config", str(config),
+            ], cwd=str(workspace))
+            async with stdio_client(server) as (read, write), ClientSession(read, write, 20) as session:
+                await session.initialize()
+                tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+                self.assertEqual(set(tools), {"storage_status", "scan_storage", "restore_storage"})
+                self.assertTrue(tools["storage_status"].annotations.read_only_hint)
+                self.assertTrue(tools["scan_storage"].annotations.read_only_hint)
+                self.assertTrue(tools["restore_storage"].annotations.destructive_hint)
+
+                status = await session.call_tool("storage_status")
+                self.assertFalse(status.is_error)
+                self.assertIn("Cleanup starts below 1 GiB", status.content[0].text)
+                scan = await session.call_tool("scan_storage")
+                self.assertFalse(scan.is_error)
+                self.assertIn(str(cache), scan.content[0].text)
+                for args in ({"force": "true"}, {"force": True, "path": "/"}):
+                    self.assertTrue((await session.call_tool("restore_storage", args)).is_error)
+                    self.assertTrue(cache.exists())
+
+                skipped = await session.call_tool("restore_storage")
+                self.assertFalse(skipped.is_error)
+                self.assertIn("Cleanup skipped", skipped.content[0].text)
+                self.assertTrue(cache.exists())
+                restored = await session.call_tool("restore_storage", {"force": True})
+                self.assertFalse(restored.is_error)
+                self.assertFalse(cache.exists(), restored.content[0].text)
+
+                config.unlink()
+                self.assertTrue((await session.call_tool("storage_status")).is_error)

@@ -17,6 +17,12 @@ RECOVERY_TIMEOUT = 240
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / (
     "workspace-storage-guard/config.json"
 )
+MCP_SERVER = "workspace-storage-guard"
+MCP_TOOLS = {
+    "storage_status": "status",
+    "scan_storage": "scan",
+    "restore_storage": "guard",
+}
 
 
 class GuardError(Exception):
@@ -242,6 +248,24 @@ def reply(mode, client, error, message):
     return 2 if error else 0
 
 
+def storage_tool_call(client):
+    if sys.stdin.isatty():
+        return False
+    try:
+        event = json.load(sys.stdin)
+    except (ValueError, OSError, RecursionError):
+        return False
+    key = "toolName" if client == "copilot" else "tool_name"
+    name = event.get(key) if isinstance(event, dict) else None
+    if not isinstance(name, str):
+        return False
+    if client == "copilot":
+        server, _, tool = name.rpartition("-")
+        return server == MCP_SERVER and tool in MCP_TOOLS
+    server, _, tool = name.rpartition("__")
+    return tool in MCP_TOOLS and server in (f"mcp__{MCP_SERVER}", f"mcp__{MCP_SERVER.replace('-', '_')}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -254,6 +278,8 @@ def main():
     hook.add_argument("client", choices=("claude", "codex", "copilot", "hermes"))
     args = parser.parse_args()
     client = getattr(args, "client", None)
+    if args.mode == "hook" and storage_tool_call(client):
+        return 0
     try:
         workspace, minimum, target, projects, cargo, generated = read_config(args.config)
         if args.mode == "status":

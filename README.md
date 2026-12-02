@@ -27,6 +27,38 @@ Cleanup requires a Git-ignored directory on the workspace volume with zero track
 
 For `disposable_paths`, cleanup also checks for nested Git metadata, changes in the past 24 hours, and running processes owned by your user with a working directory inside the checkout. It stays on the workspace volume and skips symlink targets. Run `guard` from outside the checkout if you want to clean its outputs. A process using the files from another directory or starting just after the check can still race cleanup, so list directories whose loss is acceptable.
 
+## Connect the local MCP server
+
+From the repository root, use Python 3.10+ to install the optional MCP dependency in a virtual environment. Keep your config JSON outside the repository.
+
+```sh
+mcp_venv="$HOME/.local/share/workspace-storage-guard/mcp-venv"
+python3 -m venv "$mcp_venv"
+mcp_python="$mcp_venv/bin/python"
+"$mcp_python" -m pip install -r requirements-mcp.txt
+mcp_server="$PWD/mcp_server.py"
+guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
+```
+
+Run the registration commands for the clients you use. In Hermes, enable the three tools when prompted. For Codex, add `tool_timeout_sec = 300` to the generated `[mcp_servers.workspace-storage-guard]` section in your Codex config.
+
+```sh
+hermes mcp add workspace-storage-guard --command "$mcp_python" --args "$mcp_server" --config "$guard_config"
+claude mcp add --scope user --transport stdio workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$guard_config"
+copilot mcp add --timeout 300000 workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$guard_config"
+codex mcp add workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$guard_config"
+```
+
+Start a fresh session. The client starts the server over stdio. The macOS LaunchAgent runs scheduled cleanup independently.
+
+| Tool | Use |
+| --- | --- |
+| `storage_status` | Check available space and cleanup thresholds. |
+| `scan_storage` | Show the largest directories in the configured workspace. |
+| `restore_storage` | Reclaim eligible generated files when free space is below the minimum. Pass `force: true` to reclaim all eligible configured output regardless of free space. |
+
+Ask the agent to “Run Workspace Storage Guard with `restore_storage(force=true)`” to force a cleanup. Forced cleanup still applies the allowlist, eligibility checks, and cleanup lock. The guard hook lets these three MCP calls through so you can diagnose low storage and run cleanup while other calls are blocked. Scan results include local directory paths, which the calling client may include in its conversation history or send to its model provider. Run `"$mcp_python" -m unittest -v` to run the CLI and MCP tests.
+
 ## Connect agent hooks
 
 Replace `/absolute/path/to/python3` and `/absolute/path/to/storage_guard.py` with your actual paths. Quote each path in the command if it contains spaces. Add `--config /absolute/path/to/config.json` before `hook` if the agent runs with a different config home. Merge the entries into existing settings and retain any current hooks.
