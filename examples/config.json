@@ -6,7 +6,7 @@
   "disposable_paths": ["my-web-app/.next", "my-web-app/node_modules", "my-swift-project/.build"],
   "hook_mode": "advisory",
   "cache_cleanup": [],
-  "containers": {"enabled": false, "prune_stopped": false},
+  "containers": {"enabled": false, "runtime": "docker", "prune_stopped": false},
   "max_mem_used_pct": null,
   "notify": false,
   "notify_cooldown_min": 30

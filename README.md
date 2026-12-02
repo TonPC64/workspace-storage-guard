@@ -1,6 +1,6 @@
 # Workspace Storage Guard
 
-Workspace Storage Guard is a local MCP server and command-line tool for software developers on macOS and Linux. It reports free space, ranks workspace directories by size, and reclaims allowlisted build output such as Cargo debug artifacts, Next.js caches, and `node_modules`. You can also enable cleanup of developer caches and unused container resources.
+Workspace Storage Guard is a local MCP server and command-line tool for software developers on macOS and Linux. It reports free space, ranks workspace directories by size, and reclaims allowlisted build output such as Cargo debug artifacts, Next.js caches, and `node_modules`. Optional cleanup covers developer caches and unused container resources on Rancher Desktop, Colima, Docker Desktop, Podman, and Kiri.
 
 ## Connect your agent
 
@@ -10,7 +10,7 @@ For example, register it in Codex using the package from PyPI.
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
-  workspace-storage-guard@0.2.0
+  workspace-storage-guard@0.3.0
 ```
 
 Start a fresh agent session and ask it to call `storage_status`.

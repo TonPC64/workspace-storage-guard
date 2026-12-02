@@ -34,7 +34,8 @@ python3 storage_guard.py --config "$guard_config" status
 | --- | --- | --- |
 | `hook_mode` | `"advisory"` | Schedules background cleanup when space is low and lets the tool call proceed. Use `"enforce"` to make pre-tool hooks wait for recovery and block the call if recovery fails. Config errors let the call proceed in either mode. |
 | `cache_cleanup` | `[]` | Lists global developer caches to clean after workspace cleanup, in the order given. |
-| `containers.enabled` | `false` | Adds local Docker storage to status and allows cleanup of dangling images and unused build cache under disk pressure. |
+| `containers.enabled` | `false` | Adds local container storage to status and allows cleanup of dangling images under disk pressure. Docker-compatible engines also prune unused build cache. |
+| `containers.runtime` | `"docker"` | Uses the active local Docker context. Set to `"podman"` to use the native Podman CLI. |
 | `containers.prune_stopped` | `false` | Also prunes stopped containers created more than 24 hours ago. This deletes their writable layers. |
 | `max_mem_used_pct` | `null` | Set an integer from 1 to 100 to warn when memory use exceeds that percentage. The guard reports the five largest processes by resident memory. |
 | `notify` | `false` | Sends a desktop notification when a background check finishes below the disk minimum or above the memory threshold. Requires a graphical user session and `notify-send` on Linux. |
@@ -50,7 +51,7 @@ Install `uv` and create the local config above. For a new registration, run the 
 
 ```sh
 uvx_bin="$(command -v uvx)"
-guard_package='workspace-storage-guard@0.2.0'
+guard_package='workspace-storage-guard@0.3.0'
 guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
 
 hermes mcp add workspace-storage-guard --command "$uvx_bin" --args "$guard_package" --config "$guard_config"
@@ -72,11 +73,11 @@ Run `command -v uvx` to get the executable's absolute path. Find the existing `w
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` | `mcpServers.workspace-storage-guard` |
 | Codex | `~/.codex/config.toml` | `[mcp_servers.workspace-storage-guard]` |
 
-Set `command` to the absolute `uvx` path. In `args`, replace the path to `mcp_server.py` or the Git-based package arguments with `workspace-storage-guard@0.2.0`. Keep your existing `--config` path, tool selection, and timeouts. You can omit `--config` when using the default config location.
+Set `command` to the absolute `uvx` path. In `args`, replace the path to `mcp_server.py` or the Git-based package arguments with `workspace-storage-guard@0.3.0`. Keep your existing `--config` path, tool selection, and timeouts. You can omit `--config` when using the default config location.
 
 ```json
 [
-  "workspace-storage-guard@0.2.0",
+  "workspace-storage-guard@0.3.0",
   "--config",
   "/path/to/config.json"
 ]
@@ -248,7 +249,7 @@ gh workflow run release.yml --ref main -f tag=v0.1.0
 After the workflow succeeds, check the package from the public index.
 
 ```sh
-uvx workspace-storage-guard@0.2.0 --help
+uvx workspace-storage-guard@0.3.0 --help
 ```
 
 [Astral guide to building and publishing a package](https://docs.astral.sh/uv/guides/package/#building-and-publishing-a-package)

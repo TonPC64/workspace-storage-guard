@@ -24,6 +24,7 @@ CACHE_COMMANDS = {
     "pnpm-store": ("pnpm", "store", "prune"),
     "pip": ("pip3", "cache", "purge"),
     "homebrew": ("brew", "cleanup", "-s", "--prune=7"),
+    "xcode-unavailable-simulators": ("xcrun", "simctl", "delete", "unavailable"),
 }
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / (
     "workspace-storage-guard/config.json"
@@ -88,11 +89,12 @@ def read_config(path):
     ):
         raise GuardError("List supported cache names in a cache_cleanup JSON array.")
     containers = data.get("containers", {})
-    if not isinstance(containers, dict) or any(
-        key not in ("enabled", "prune_stopped") or type(value) is not bool
-        for key, value in containers.items()
+    if not isinstance(containers, dict) or containers.keys() - {"enabled", "prune_stopped", "runtime"} or any(
+        type(containers.get(key, False)) is not bool for key in ("enabled", "prune_stopped")
     ):
-        raise GuardError("Set containers.enabled and containers.prune_stopped to booleans.")
+        raise GuardError("Use containers.enabled and containers.prune_stopped booleans and an optional runtime.")
+    if containers.get("runtime", "docker") not in ("docker", "podman"):
+        raise GuardError("Set containers.runtime to docker or podman.")
     return workspace, minimum * GIB, target * GIB, projects, cargo, generated, data
 
 
@@ -281,9 +283,17 @@ def clean_cache(name, filesystem, deadline):
     if name in CACHE_COMMANDS:
         tool, *args = CACHE_COMMANDS[name]
         executable = shutil.which(tool)
-        if executable:
-            run_local([executable, *args], deadline, limit=30, cwd=Path.home(),
-                      env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1"))
+        if not executable:
+            return
+        if name == "xcode-unavailable-simulators":
+            if sys.platform != "darwin":
+                return
+            try:
+                run_local([executable, "--find", "simctl"], deadline)
+            except subprocess.CalledProcessError:
+                return
+        run_local([executable, *args], deadline, limit=30, cwd=Path.home(),
+                  env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1"))
         return
 
     if sys.platform != "darwin":
@@ -329,6 +339,8 @@ def local_docker(deadline):
     restart = ""
     if sys.platform == "darwin":
         home = Path.home().resolve()
+        if socket == (home / ".kiri/run/docker.sock").resolve():
+            restart = "Kiri"
         if socket == home / ".rd/docker.sock":
             rdctl = shutil.which("rdctl")
             if rdctl:
@@ -337,16 +349,49 @@ def local_docker(deadline):
         profile = "default" if context == "colima" else context.removeprefix("colima-")
         if (context == "colima" or context.startswith("colima-")) and re.fullmatch(r"[a-zA-Z0-9][\w.-]*", profile):
             colima = shutil.which("colima")
-            if colima and socket == home / ".colima" / profile / "docker.sock":
+            colima_home = Path(os.environ.get("COLIMA_HOME") or home / ".colima")
+            if not colima_home.is_absolute() or not colima_home.is_dir():
+                colima_home = home / ".colima"
+                config_home = os.environ.get("XDG_CONFIG_HOME")
+                if not colima_home.is_dir() and config_home and Path(config_home).is_absolute():
+                    colima_home = Path(config_home) / "colima"
+            if colima and socket == colima_home.resolve() / profile / "docker.sock":
                 vm = [colima, "--profile", profile, "ssh", "--"]
                 restart = "Colima"
     # Use the inspected local socket even if the context is switched or edited mid-run.
     return [docker, "--host", f"unix://{socket}"], vm, restart
 
 
-def docker_data_root(docker, deadline):
+def local_container_runtime(engine, deadline):
+    if engine == "docker":
+        return local_docker(deadline)
+
+    podman = shutil.which("podman")
+    if not podman or os.environ.get("CONTAINER_HOST") or os.environ.get("CONTAINER_CONNECTION"):
+        return None
+    if sys.platform.startswith("linux"):
+        return [podman, "--remote=false"], [], ""
+    if sys.platform != "darwin":
+        return None
     try:
-        root = run_local([*docker, "info", "--format", "{{.DockerRootDir}}"], deadline).strip()
+        machines = json.loads(run_local([podman, "machine", "list", "--format", "json"], deadline))
+        (name,) = (machine["Name"] for machine in machines if machine["Running"] is True)
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            return None
+        endpoint = run_local([podman, "machine", "inspect", "--format",
+                              "{{.ConnectionInfo.PodmanSocket.Path}}", name], deadline).strip()
+        socket = Path(endpoint)
+        if not socket.is_absolute() or not stat.S_ISSOCK(socket.stat().st_mode):
+            return None
+    except (OSError, GuardError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    return [podman, "--url", f"unix://{socket}"], [podman, "machine", "ssh", name], f"Podman machine {name}"
+
+
+def container_data_root(cli, engine, deadline):
+    root_format = "{{.Store.GraphRoot}}" if engine == "podman" else "{{.DockerRootDir}}"
+    try:
+        root = run_local([*cli, "info", "--format", root_format], deadline).strip()
         if re.fullmatch(r"/[a-zA-Z0-9._/-]+", root) and ".." not in Path(root).parts:
             return root
     except (OSError, GuardError, subprocess.SubprocessError):
@@ -370,20 +415,30 @@ def vm_mount(vm, data_root, deadline):
     return None
 
 
-def container_mount(vm, root, deadline):
+def container_mount(vm, root, engine, deadline):
     if root:
         return vm_mount(vm, root, deadline)
-    return vm_mount(vm, "/var/lib/docker", deadline) or vm_mount(vm, "/var/lib", deadline)
+    if engine == "docker":
+        return vm_mount(vm, "/var/lib/docker", deadline) or vm_mount(vm, "/var/lib", deadline)
+    return None
 
 
 def read_only_vm(restart):
     return f"Container VM disk is read-only. Free host space, then restart {restart}."
 
 
-def container_status(runtime, deadline):
-    docker, vm, restart = runtime
+def container_status(runtime, engine, deadline):
+    cli, vm, restart = runtime
+    if restart == "Kiri":
+        kiri = shutil.which("kiri") or Path.home() / ".kiri/bin/kiri"
+        try:
+            output = run_local([kiri, "storage", "status"], deadline)
+            if output.strip():
+                return f"Kiri storage usage:\n{output.rstrip()}"
+        except (OSError, GuardError, subprocess.SubprocessError):
+            pass
     if vm:
-        mount = container_mount(vm, docker_data_root(docker, deadline), deadline)
+        mount = container_mount(vm, container_data_root(cli, engine, deadline), engine, deadline)
         if mount:
             target, read_only, _ = mount
             state = read_only_vm(restart) if read_only else "Container VM data mount is writable."
@@ -394,20 +449,21 @@ def container_status(runtime, deadline):
             except (OSError, GuardError, subprocess.SubprocessError, ValueError, IndexError):
                 return state
     try:
-        output = run_local([*docker, "system", "df"], deadline)
-        return f"Docker storage usage (VM mount state unavailable):\n{output.rstrip()}"
+        output = run_local([*cli, "system", "df"], deadline)
+        return f"{engine.capitalize()} storage usage (VM mount state unavailable):\n{output.rstrip()}"
     except (OSError, GuardError, subprocess.SubprocessError):
         return ""
 
 
 def clean_containers(workspace, target, settings, deadline):
-    runtime = local_docker(deadline)
+    engine = settings.get("runtime", "docker")
+    runtime = local_container_runtime(engine, deadline)
     if not runtime:
         return []
-    docker, vm, restart = runtime
-    root = docker_data_root(docker, deadline)
+    cli, vm, restart = runtime
+    root = container_data_root(cli, engine, deadline)
     if vm:
-        mount = container_mount(vm, root, deadline)
+        mount = container_mount(vm, root, engine, deadline)
         if mount and mount[1]:
             return [read_only_vm(restart)]
         if root and not mount:
@@ -418,15 +474,17 @@ def clean_containers(workspace, target, settings, deadline):
     prunes = []
     if settings.get("prune_stopped"):
         prunes.append(("container", "prune", "-f", "--filter", "until=24h"))
-    prunes.extend([("image", "prune", "-f"), ("builder", "prune", "-f")])
+    prunes.append(("image", "prune", "-f"))
+    if engine == "docker":
+        prunes.append(("builder", "prune", "-f"))
     failures = []
     for command in prunes:
         if free_bytes(workspace) >= target or time.monotonic() >= deadline:
             return failures
         try:
-            run_local([*docker, *command], deadline, limit=30)
+            run_local([*cli, *command], deadline, limit=30)
         except (OSError, GuardError, subprocess.SubprocessError):
-            failures.append(f"Docker {command[0]} prune failed. Check the Docker daemon.")
+            failures.append(f"{engine.capitalize()} {command[0]} prune failed.")
     if vm and free_bytes(workspace) < target:
         current = vm_mount(vm, root, deadline)
         if current and current[1]:
@@ -639,11 +697,13 @@ def main():
         workspace, minimum, target, projects, cargo, generated, data = read_config(path)
         if args.mode == "status":
             containers = ""
-            if data.get("containers", {}).get("enabled"):
+            settings = data.get("containers", {})
+            if settings.get("enabled"):
                 deadline = time.monotonic() + 20
-                runtime = local_docker(deadline)
+                engine = settings.get("runtime", "docker")
+                runtime = local_container_runtime(engine, deadline)
                 if runtime:
-                    containers = container_status(runtime, deadline)
+                    containers = container_status(runtime, engine, deadline)
             message = "\n".join(filter(None, (
                 status_summary(free_bytes(workspace), minimum, target),
                 memory_message(data.get("max_mem_used_pct"), status=True),

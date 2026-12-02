@@ -246,7 +246,7 @@ class StorageGuardTest(unittest.TestCase):
     def test_optional_cleanup_config_rejects_unknown_actions(self):
         data = {"workspace": str(self.root), "min_free_gib": 1, "target_free_gib": 2}
         for settings in ({"cache_cleanup": ["everything"]}, {"containers": {"enabled": "yes"}},
-                         {"containers": {"prune_volumes": True}}):
+                         {"containers": {"prune_volumes": True}}, {"containers": {"runtime": "remote"}}):
             with self.subTest(settings=settings):
                 self.config.write_text(json.dumps({**data, **settings}))
                 with self.assertRaises(guard.GuardError):
@@ -281,6 +281,18 @@ class StorageGuardTest(unittest.TestCase):
                 patch.object(guard, "run_local") as run:
             guard.clean_cache("npm", self.root.stat().st_dev, time.monotonic() + 30)
         run.assert_not_called()
+
+    def test_simulator_cleanup_requires_simctl(self):
+        deadline = time.monotonic() + 30
+        with patch.object(guard.sys, "platform", "darwin"), \
+                patch.object(guard.shutil, "which", return_value="/usr/bin/xcrun"), \
+                patch.object(guard, "run_local") as run:
+            run.side_effect = subprocess.CalledProcessError(1, "xcrun")
+            guard.clean_cache("xcode-unavailable-simulators", self.root.stat().st_dev, deadline)
+            run.assert_called_once_with(["/usr/bin/xcrun", "--find", "simctl"], deadline)
+            run.reset_mock(side_effect=True)
+            guard.clean_cache("xcode-unavailable-simulators", self.root.stat().st_dev, deadline)
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/xcrun", "simctl", "delete", "unavailable"])
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS DerivedData")
     def test_xcode_cleanup_removes_only_stale_standard_cache_contents(self):
@@ -322,6 +334,47 @@ class StorageGuardTest(unittest.TestCase):
                 patch.object(guard, "run_local", side_effect=["example", "ssh://example.test"]):
             self.assertIsNone(guard.local_docker(deadline))
 
+    def test_colima_custom_home_pairs_socket_with_the_profile(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as endpoint:
+            colima_home = Path(temp).resolve()
+            socket_path = colima_home / "dev/docker.sock"
+            socket_path.parent.mkdir()
+            endpoint.bind(str(socket_path))
+            with patch.dict(os.environ, {"COLIMA_HOME": str(colima_home), "DOCKER_HOST": ""}), \
+                    patch.object(guard.sys, "platform", "darwin"), \
+                    patch.object(guard.shutil, "which", side_effect=lambda tool: "/bin/" + tool), \
+                    patch.object(guard, "run_local", side_effect=["colima-dev", f"unix://{socket_path}"]):
+                _, vm, runtime = guard.local_docker(time.monotonic() + 30)
+            self.assertEqual(vm, ["/bin/colima", "--profile", "dev", "ssh", "--"])
+            self.assertEqual(runtime, "Colima")
+
+    def test_podman_machine_pins_a_local_socket_and_rejects_remote_override(self):
+        deadline = time.monotonic() + 30
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as endpoint:
+            socket_path = Path(temp) / "podman.sock"
+            endpoint.bind(str(socket_path))
+            machines = json.dumps([{"Name": "stopped", "Running": False}, {"Name": "dev", "Running": True}])
+            with patch.dict(os.environ, {"CONTAINER_HOST": "", "CONTAINER_CONNECTION": ""}), \
+                    patch.object(guard.sys, "platform", "darwin"), \
+                    patch.object(guard.shutil, "which", return_value="/bin/podman"), \
+                    patch.object(guard, "run_local", side_effect=[machines, str(socket_path)]) as run:
+                cli, vm, name = guard.local_container_runtime("podman", deadline)
+                self.assertEqual(cli, ["/bin/podman", "--url", f"unix://{socket_path}"])
+                self.assertEqual(vm, ["/bin/podman", "machine", "ssh", "dev"])
+                self.assertEqual(name, "Podman machine dev")
+                self.assertEqual(run.call_args.args[0][-1], "dev")
+                run.reset_mock()
+                with patch.dict(os.environ, {"CONTAINER_HOST": "ssh://example.test"}):
+                    self.assertIsNone(guard.local_container_runtime("podman", deadline))
+                run.assert_not_called()
+
+    def test_kiri_status_reports_host_disk_usage(self):
+        with patch.object(guard.shutil, "which", return_value="/bin/kiri"), \
+                patch.object(guard, "run_local", return_value="Taken on macOS   3.0 GB\n") as run:
+            result = guard.container_status((["docker"], [], "Kiri"), "docker", time.monotonic() + 30)
+        self.assertEqual(run.call_args.args[0], ["/bin/kiri", "storage", "status"])
+        self.assertIn("Taken on macOS   3.0 GB", result)
+
     def test_container_status_reports_vm_usage_and_emergency_read_only(self):
         runtime = (["docker"], ["rdctl", "shell"], "Rancher Desktop")
         mount = {"filesystems": [{
@@ -333,14 +386,14 @@ class StorageGuardTest(unittest.TestCase):
             "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
             "/dev/vdb 4194304 2097152 2097152 50% /mnt/data",
         ]):
-            result = guard.container_status(runtime, time.monotonic() + 30)
+            result = guard.container_status(runtime, "docker", time.monotonic() + 30)
         self.assertIn("2.0 of 4.0 GiB (50%)", result)
         self.assertIn("read-only. Free host space, then restart Rancher Desktop.", result)
 
     def test_container_cleanup_skips_prune_if_vm_is_read_only(self):
         runtime = (["docker"], ["rdctl", "shell"], "Rancher Desktop")
         with patch.object(guard, "local_docker", return_value=runtime), \
-                patch.object(guard, "docker_data_root", return_value="/var/lib/docker"), \
+                patch.object(guard, "container_data_root", return_value="/var/lib/docker"), \
                 patch.object(guard, "vm_mount", return_value=("/mnt/data", True, False)), \
                 patch.object(guard, "run_local") as run:
             result = guard.clean_containers(self.root, 3 * guard.GIB, {}, time.monotonic() + 30)
@@ -352,7 +405,7 @@ class StorageGuardTest(unittest.TestCase):
         for stopped in (False, True):
             with self.subTest(stopped=stopped), \
                     patch.object(guard, "local_docker", return_value=runtime), \
-                    patch.object(guard, "docker_data_root", return_value="/var/lib/docker"), \
+                    patch.object(guard, "container_data_root", return_value="/var/lib/docker"), \
                     patch.object(guard, "vm_mount", return_value=("/mnt/data", False, True)), \
                     patch.object(guard, "free_bytes", return_value=guard.GIB), \
                     patch.object(guard, "run_local") as run:
@@ -366,6 +419,21 @@ class StorageGuardTest(unittest.TestCase):
             ])
             self.assertEqual([call.args[0] for call in run.call_args_list], expected)
             self.assertEqual(result, [])
+
+    def test_podman_prune_uses_native_graph_root_and_preserves_other_resources(self):
+        cli = ["podman", "--remote=false"]
+        deadline = time.monotonic() + 30
+        with patch.object(guard, "local_container_runtime", return_value=(cli, [], "")), \
+                patch.object(guard, "free_bytes", return_value=guard.GIB), \
+                patch.object(guard, "run_local", side_effect=["/var/lib/containers/storage", "", ""]) as run:
+            result = guard.clean_containers(self.root, 3 * guard.GIB, {"runtime": "podman", "prune_stopped": True},
+                                            deadline)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            [*cli, "info", "--format", "{{.Store.GraphRoot}}"],
+            [*cli, "container", "prune", "-f", "--filter", "until=24h"],
+            [*cli, "image", "prune", "-f"],
+        ])
+        self.assertEqual(result, [])
 
 
 if __name__ == "__main__":

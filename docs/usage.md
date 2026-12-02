@@ -12,7 +12,7 @@ The terminal examples below run from the repository root and use your default co
 
 > Call `storage_status` on `workspace-storage-guard` and show my free space, cleanup threshold, and cleanup target.
 
-The disk reading covers the volume that holds your configured workspace. If you enable memory checks, high-memory warnings include local process names and resident sizes. If you enable container checks, status also reports available Docker storage data.
+The disk reading covers the volume that holds your configured workspace. If you enable memory checks, high-memory warnings include local process names and resident sizes. If you enable container checks, status also reports available storage data for the selected container runtime.
 
 ```sh
 python3 storage_guard.py status
@@ -61,11 +61,24 @@ When workspace cleanup leaves the host below the target, the guard tries the nam
 | `pnpm-store` | Run `pnpm store prune` to remove unreferenced packages. |
 | `pip` | Run `pip3 cache purge`. |
 | `homebrew` | Run `brew cleanup -s --prune=7`. Homebrew can also remove old installed versions. |
-| `xcode-derived-data` | Clear the standard `~/Library/Developer/Xcode/DerivedData` cache on the workspace volume after Xcode and Swift builds exit and its contents have gone 24 hours without changes. Simulator devices are preserved. |
+| `xcode-derived-data` | Clear the standard `~/Library/Developer/Xcode/DerivedData` cache on the workspace volume after Xcode and Swift builds exit and its contents have gone 24 hours without changes. |
+| `xcode-unavailable-simulators` | Run `xcrun simctl delete unavailable` to delete unavailable simulator devices and their data. Enable this separately from DerivedData cleanup. |
 
-With `containers.enabled`, the guard inspects the active Docker context and uses its verified Unix socket. A stopped daemon, a remote context, or a `DOCKER_HOST` override is skipped. After workspace and cache cleanup, the guard can prune dangling images and unused build cache. With `containers.prune_stopped`, it also prunes stopped containers created more than 24 hours ago, discarding their writable layers. Docker volumes are preserved.
+### Container runtimes
 
-Rancher Desktop in Docker mode and Colima with standard Docker socket paths support guest filesystem usage and read-only checks. After pruning, the guard can issue `fstrim` on a verified writable ext4 data mount. If the VM disk is read-only, free space on the host and restart the VM before retrying. Docker Desktop, OrbStack, and other local Docker setups use Docker's usage summary and the runtime's own host space reclamation.
+Set `"containers": {"enabled": true, "runtime": "docker"}` to use the active local Docker context, or set `"runtime": "podman"` to use native Podman. Docker contexts must point to a Unix socket. The guard skips remote connections and environment overrides such as `DOCKER_HOST`, `CONTAINER_HOST`, and `CONTAINER_CONNECTION` for the respective engines. On macOS, Podman requires exactly one running local machine. On Linux, it uses the local Podman store.
+
+After workspace and cache cleanup, the guard prunes dangling images and, on Docker-compatible engines, unused build cache. With `containers.prune_stopped`, it also prunes stopped containers created more than 24 hours ago, discarding their writable layers. Named and anonymous volumes are preserved.
+
+| Runtime | Status and host disk reclamation |
+| --- | --- |
+| Rancher Desktop in Docker (Moby) mode | Uses `rdctl shell` to check guest disk usage and detect read-only mounts. Can trim a verified writable ext4 data mount. |
+| Colima in Docker mode | Uses the active Colima profile's socket and `colima ssh` for guest disk usage, read-only detection, and verified ext4 trim. |
+| Docker Desktop, OrbStack, and other local Docker setups | Uses `docker system df` for engine usage. The runtime manages host disk reclamation. |
+| Podman | On macOS, checks disk usage and read-only state on the running machine. Can trim a verified writable ext4 data mount. Other filesystems and local Linux installs use their own space reclamation. |
+| Kiri | Uses `kiri storage status` for macOS disk usage when the Kiri context is active. To explicitly return space from its VM disk to macOS, run `kiri storage reclaim`. |
+
+If the guard reports a read-only VM disk, free space on the host and restart the VM before retrying.
 
 ## Check why a directory was skipped
 
