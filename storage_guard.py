@@ -142,7 +142,7 @@ def clean_generated(directory, filesystem, deadline):
                    timeout=max(0, deadline - time.monotonic()))
 
 
-def recover(path, workspace, minimum, target, projects, cargo, background, generated=()):
+def recover(path, workspace, minimum, target, projects, cargo, background, generated=(), *, force=False):
     if background and free_bytes(workspace) >= minimum:
         return ""
 
@@ -162,13 +162,13 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
                 time.sleep(0.25)
 
         before = free_bytes(workspace)
-        if before >= minimum:
+        if not force and before >= minimum:
             return ""
         failures = []
         filesystem = workspace.stat().st_dev
         for relative in projects:
             project = workspace / relative
-            if free_bytes(workspace) >= target:
+            if not force and free_bytes(workspace) >= target:
                 break
             if time.monotonic() >= deadline:
                 failures.append("Cleanup reached its time limit. Retry to continue.")
@@ -205,7 +205,7 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
                 failures.append(f"{relative}: {error}")
 
         for relative in generated:
-            if free_bytes(workspace) >= target:
+            if not force and free_bytes(workspace) >= target:
                 break
             if time.monotonic() >= deadline:
                 failures.append("Cleanup reached its time limit. Retry to continue.")
@@ -224,7 +224,7 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
             raise GuardError(
                 f"{after / GIB:.1f} GiB free, below the {minimum // GIB} GiB minimum. {details}"
             )
-        summary = f"Free space rose from {before / GIB:.1f} GiB to {after / GIB:.1f} GiB."
+        summary = f"Free space was {before / GIB:.1f} GiB before cleanup and {after / GIB:.1f} GiB afterward."
         return " ".join([summary, *failures])
 
 
@@ -246,8 +246,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("status", "scan", "guard", "background"):
+    for mode in ("status", "scan", "background"):
         commands.add_parser(mode)
+    manual = commands.add_parser("guard")
+    manual.add_argument("--force", action="store_true", help="clean all eligible paths regardless of free space")
     hook = commands.add_parser("hook")
     hook.add_argument("client", choices=("claude", "codex", "copilot", "hermes"))
     args = parser.parse_args()
@@ -263,7 +265,8 @@ def main():
             message = f"{free_bytes(workspace) / GIB:.1f} GiB free on the workspace volume.\n{scan(workspace)}"
         else:
             message = recover(
-                args.config, workspace, minimum, target, projects, cargo, args.mode == "background", generated
+                args.config, workspace, minimum, target, projects, cargo, args.mode == "background", generated,
+                force=getattr(args, "force", False),
             )
     except (GuardError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as err:
         return reply(args.mode, client, True, f"Workspace storage guard: {err}")

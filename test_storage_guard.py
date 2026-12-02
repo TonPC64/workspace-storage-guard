@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -63,6 +64,27 @@ class StorageGuardTest(unittest.TestCase):
         }))
         with self.assertRaisesRegex(guard.GuardError, "overlaps a Cargo target"):
             guard.read_config(self.config)
+
+    @unittest.skipUnless(shutil.which("lsof"), "lsof unavailable")
+    def test_force_cli_cleans_all_eligible_output_above_target(self):
+        (self.project / ".gitignore").write_text("/.next/\n/.build/\n")
+        outputs = [self.project / name for name in (".next", ".build")]
+        old = time.time() - 2 * 86400
+        for output in outputs:
+            output.mkdir()
+            os.utime(output, (old, old))
+        self.config.write_text(json.dumps({
+            "workspace": str(self.root), "min_free_gib": 40, "target_free_gib": 60,
+            "disposable_paths": [str(output.relative_to(self.root)) for output in outputs],
+        }))
+        args = ["storage_guard.py", "--config", str(self.config), "guard"]
+        with patch.object(guard, "free_bytes", return_value=70 * guard.GIB):
+            with patch.object(sys, "argv", args):
+                self.assertEqual(guard.main(), 0)
+                self.assertTrue(all(output.exists() for output in outputs))
+            with patch.object(sys, "argv", [*args, "--force"]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(guard.main(), 0)
+        self.assertFalse(any(output.exists() for output in outputs))
 
     @unittest.skipUnless(shutil.which("lsof"), "lsof unavailable")
     def test_reclaims_stale_ignored_output_without_cargo(self):

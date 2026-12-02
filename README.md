@@ -15,10 +15,13 @@ Clone this repository to a trusted location and copy `config.example.json` to `$
 python3 storage_guard.py status
 python3 storage_guard.py scan
 python3 storage_guard.py guard
+python3 storage_guard.py guard --force
 python3 -m unittest -v
 ```
 
 `scan` reports free space on the workspace volume and the largest directory totals, grouped up to two levels deep. Directory totals include their descendants. `guard` starts cleanup below `min_free_gib` and tries Cargo projects, then other listed paths, until it reaches `target_free_gib` or runs out of candidates. Tool calls can proceed once free space reaches the minimum and the cleanup lock is released.
+
+Run `guard --force` to clean all eligible configured directories regardless of free space. This one-time run still applies the cleanup checks below. Scheduled runs and hooks continue to use the configured thresholds.
 
 Cleanup requires a Git-ignored directory on the workspace volume with zero tracked files under it and a path free of symlinks. Cargo cleanup also checks for a manifest and cache marker, pins both Cargo output paths, and defers while Cargo, `rustc`, or `rustdoc` is running. It preserves release, documentation, and cross-compiled outputs.
 
