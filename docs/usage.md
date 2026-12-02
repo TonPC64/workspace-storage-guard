@@ -60,9 +60,12 @@ When workspace cleanup leaves the host below the target, the guard tries the nam
 | `npm` | Run `npm cache clean --force`. |
 | `pnpm-store` | Run `pnpm store prune` to remove unreferenced packages. |
 | `pip` | Run `pip3 cache purge`. |
+| `uv` | Run `uv cache clean` on the configured uv cache. |
 | `homebrew` | Run `brew cleanup -s --prune=7`. Homebrew can also remove old installed versions. |
 | `xcode-derived-data` | Clear the standard `~/Library/Developer/Xcode/DerivedData` cache on the workspace volume after Xcode and Swift builds exit and its contents have gone 24 hours without changes. |
 | `xcode-unavailable-simulators` | Run `xcrun simctl delete unavailable` to delete unavailable simulator devices and their data. Enable this separately from DerivedData cleanup. |
+
+Add `"uv"` to your `cache_cleanup` array to enable it. The guard requires a valid cache tag and skips this action when it is running from the uv cache it would clear. Clearing a cache can interrupt other running `uvx` tools or break environments installed with uv's `symlink` link mode. For scheduled cleanup, use a persistent guard installation and give long-running `uvx` servers a separate cache with `uvx --cache-dir /path/to/server-cache ...`. [uv cache documentation](https://docs.astral.sh/uv/concepts/cache/)
 
 ### Container runtimes
 

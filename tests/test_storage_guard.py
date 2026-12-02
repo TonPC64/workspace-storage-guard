@@ -282,6 +282,30 @@ class StorageGuardTest(unittest.TestCase):
             guard.clean_cache("npm", self.root.stat().st_dev, time.monotonic() + 30)
         run.assert_not_called()
 
+    def test_uv_cleanup_requires_a_tagged_cache_outside_the_running_environment(self):
+        cache = self.root / "uv cache"
+        cache.mkdir()
+        (cache / "unrelated").touch()
+        lookup = ["/bin/uv", "cache", "dir"]
+        deadline = time.monotonic() + 30
+        filesystem = self.root.stat().st_dev
+        with patch.object(guard.shutil, "which", return_value="/bin/uv"), \
+                patch.object(guard, "run_local", return_value=f"{cache}\n") as run:
+            with patch.object(guard.sys, "prefix", str(cache / "tool-env")):
+                with self.assertRaisesRegex(guard.GuardError, "contains the running guard"):
+                    guard.clean_cache("uv", filesystem, deadline)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [lookup])
+            run.reset_mock()
+            with self.assertRaisesRegex(guard.GuardError, "missing a valid cache tag"):
+                guard.clean_cache("uv", filesystem, deadline)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [lookup])
+            run.reset_mock()
+            shutil.copyfile(self.project / "target/CACHEDIR.TAG", cache / "CACHEDIR.TAG")
+            guard.clean_cache("uv", filesystem, deadline)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                lookup, ["/bin/uv", "cache", "clean", "--cache-dir", str(cache)],
+            ])
+
     def test_simulator_cleanup_requires_simctl(self):
         deadline = time.monotonic() + 30
         with patch.object(guard.sys, "platform", "darwin"), \

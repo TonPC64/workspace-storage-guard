@@ -23,6 +23,7 @@ CACHE_COMMANDS = {
     "npm": ("npm", "cache", "clean", "--force"),
     "pnpm-store": ("pnpm", "store", "prune"),
     "pip": ("pip3", "cache", "purge"),
+    "uv": ("uv", "cache", "clean"),
     "homebrew": ("brew", "cleanup", "-s", "--prune=7"),
     "xcode-unavailable-simulators": ("xcrun", "simctl", "delete", "unavailable"),
 }
@@ -235,15 +236,19 @@ def disposable_worktree(directory, filesystem):
     return Path(os.fsdecode(root.removesuffix(b"\n"))).resolve()
 
 
+def has_cache_tag(directory):
+    tag = directory / "CACHEDIR.TAG"
+    if not tag.is_file() or tag.is_symlink():
+        return False
+    with tag.open("rb") as file:
+        return file.readline(64).rstrip() == b"Signature: 8a477f597d28d172789f06886806bc55"
+
+
 def eligible(project, filesystem):
     if disposable_worktree(project / "target/debug", filesystem) is None:
         return False
     manifest = project / "Cargo.toml"
-    tag = project / "target/CACHEDIR.TAG"
-    if not manifest.is_file() or manifest.is_symlink() or not tag.is_file() or tag.is_symlink():
-        return False
-    with tag.open("rb") as file:
-        return file.readline(64).rstrip() == b"Signature: 8a477f597d28d172789f06886806bc55"
+    return manifest.is_file() and not manifest.is_symlink() and has_cache_tag(project / "target")
 
 
 def scan(workspace):
@@ -301,8 +306,21 @@ def clean_cache(name, filesystem, deadline):
                 run_local([executable, "--find", "simctl"], deadline)
             except subprocess.CalledProcessError:
                 return
-        run_local([executable, *args], deadline, limit=30, cwd=Path.home(),
-                  env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1"))
+        cwd = Path.home()
+        env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
+        if name == "uv":
+            cache = Path(run_local([executable, "cache", "dir"], deadline, cwd=cwd, env=env).rstrip("\r\n"))
+            if not cache.is_absolute():
+                raise GuardError("Could not resolve uv's cache directory.")
+            cache = cache.resolve()
+            if Path(sys.prefix).resolve().is_relative_to(cache):
+                raise GuardError("The uv cache contains the running guard. Use a guard installation outside that cache.")
+            if not has_cache_tag(cache):
+                if cache.is_dir() and any(cache.iterdir()):
+                    raise GuardError("The uv cache directory is missing a valid cache tag.")
+                return
+            args.extend(("--cache-dir", str(cache)))
+        run_local([executable, *args], deadline, limit=30, cwd=cwd, env=env)
         return
 
     if sys.platform != "darwin":

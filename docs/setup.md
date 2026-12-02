@@ -51,7 +51,7 @@ Install `uv` and create the local config above. For a new registration, run the 
 
 ```sh
 uvx_bin="$(command -v uvx)"
-guard_package='workspace-storage-guard@0.4.0'
+guard_package='workspace-storage-guard@0.4.1'
 guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
 
 hermes mcp add workspace-storage-guard --command "$uvx_bin" --args "$guard_package" --config "$guard_config"
@@ -73,11 +73,11 @@ Run `command -v uvx` to get the executable's absolute path. Find the existing `w
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` | `mcpServers.workspace-storage-guard` |
 | Codex | `~/.codex/config.toml` | `[mcp_servers.workspace-storage-guard]` |
 
-Set `command` to the absolute `uvx` path. In `args`, replace the path to `mcp_server.py` or the Git-based package arguments with `workspace-storage-guard@0.4.0`. Keep your existing `--config` path, tool selection, and timeouts. You can omit `--config` when using the default config location.
+Set `command` to the absolute `uvx` path. In `args`, replace the path to `mcp_server.py` or the Git-based package arguments with `workspace-storage-guard@0.4.1`. Keep your existing `--config` path, tool selection, and timeouts. You can omit `--config` when using the default config location.
 
 ```json
 [
-  "workspace-storage-guard@0.4.0",
+  "workspace-storage-guard@0.4.1",
   "--config",
   "/path/to/config.json"
 ]
@@ -249,7 +249,7 @@ gh workflow run release.yml --ref main -f tag=v0.1.0
 After the workflow succeeds, check the package from the public index.
 
 ```sh
-uvx workspace-storage-guard@0.4.0 --help
+uvx workspace-storage-guard@0.4.1 --help
 ```
 
 [Astral guide to building and publishing a package](https://docs.astral.sh/uv/guides/package/#building-and-publishing-a-package)
