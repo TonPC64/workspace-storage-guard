@@ -3,7 +3,7 @@
 ## Quick start with MCP
 
 1. Set the workspace, free-space thresholds, and cleanup allowlists in your local config. [Config setup](setup.md#create-a-local-config)
-2. Register the MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. Your client launches the server over stdio from the GitHub release. [Client registration commands](setup.md#run-with-uvx)
+2. Register the MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. Your client launches the server over stdio from the GitHub release. [Client registration commands](setup.md#run-with-uvx) · [Switch an existing registration](setup.md#switch-an-existing-registration-to-uvx)
 3. Start a new agent session and paste the `storage_status` prompt below. The reply should show the free space and both cleanup thresholds.
 
 The terminal examples below run from the repository root and use your default config. For a config at a different path, put `--config /path/to/config.json` before the subcommand.
@@ -60,4 +60,9 @@ A process can reopen generated files after the guard checks them or use them fro
 
 ## Check the MCP connection
 
-Start a fresh session after adding the server. In Hermes, run `hermes mcp test workspace-storage-guard`. In Claude Code, run `claude mcp get workspace-storage-guard` and look for **Connected**. In Copilot CLI, run `/mcp get workspace-storage-guard` inside the session to see the live state. In Codex, run `codex mcp get workspace-storage-guard` to check the saved entry, then ask the agent to call `storage_status`.
+Start a fresh session after adding or switching the server. Ask your agent to call `storage_status`. If you need to check the registration, use the command for your client.
+
+- **Hermes Agent.** Run `hermes mcp test workspace-storage-guard` and look for **Connected** and three tools.
+- **Claude Code.** Run `claude mcp get workspace-storage-guard` and look for **Connected**. The output also shows the command and arguments.
+- **GitHub Copilot CLI.** Run `/mcp get workspace-storage-guard` inside the session and look for three tools.
+- **Codex.** Run `codex mcp get workspace-storage-guard` to inspect the saved command and arguments. The `storage_status` call verifies the live connection.

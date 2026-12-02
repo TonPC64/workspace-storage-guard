@@ -32,7 +32,7 @@ python3 storage_guard.py --config "$guard_config" status
 
 ### Run with uvx
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and create the local config above. Each client starts the server from the same GitHub release using `uvx`. Run the command for each client you use. In Hermes, enable all three tools when prompted.
+Install `uv` and create the local config above. For a new registration, run the command for each client you use. In Hermes, enable all three tools when prompted. [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
 
 ```sh
 uvx_bin="$(command -v uvx)"
@@ -45,7 +45,32 @@ copilot mcp add --timeout 300000 workspace-storage-guard -- "$uvx_bin" --from "$
 codex mcp add workspace-storage-guard -- "$uvx_bin" --from "$guard_source" workspace-storage-guard --config "$guard_config"
 ```
 
-If the server is already registered, update its command and arguments in the client settings. The first launch needs access to GitHub and PyPI to install the server and its dependencies. Hooks and the LaunchAgent use `storage_guard.py` from a checkout.
+The first launch needs access to GitHub and PyPI to install the server and its dependencies. Hooks and the LaunchAgent use `storage_guard.py` from a checkout.
+
+### Switch an existing registration to uvx
+
+Run `command -v uvx` to get the executable's absolute path. Find the existing `workspace-storage-guard` entry in your client's user config. These are the default locations on macOS.
+
+| Client | User config | Entry |
+| --- | --- | --- |
+| Hermes Agent | `~/.hermes/config.yaml` | `mcp_servers.workspace-storage-guard` |
+| Claude Code | `~/.claude.json` | `mcpServers.workspace-storage-guard` |
+| GitHub Copilot CLI | `~/.copilot/mcp-config.json` | `mcpServers.workspace-storage-guard` |
+| Codex | `~/.codex/config.toml` | `[mcp_servers.workspace-storage-guard]` |
+
+Set `command` to the absolute `uvx` path. In `args`, replace the path to `mcp_server.py` with the first three arguments below. Keep your existing `--config` path, tool selection, and timeouts. If your entry has no `--config` option, use just the first three arguments.
+
+```json
+[
+  "--from",
+  "git+https://github.com/TonPC64/workspace-storage-guard.git@v0.1.0",
+  "workspace-storage-guard",
+  "--config",
+  "/path/to/config.json"
+]
+```
+
+Start a fresh session to load the updated entry. [Check the MCP connection](usage.md#check-the-mcp-connection)
 
 ### Run from a checkout
 
