@@ -1,0 +1,144 @@
+# Set up Workspace Storage Guard
+
+The CLI runs on macOS or Linux with Python 3.9+ and Git. For `disposable_paths` cleanup, install `lsof` and `find`. Cargo cleanup requires `pgrep` and a Cargo version that supports `cargo clean --profile dev` and `build.build-dir`. MCP requires Python 3.10+.
+
+## Create a local config
+
+Clone the repository to a directory where you can keep it. Run the setup commands from that checkout.
+
+```sh
+guard_config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard"
+guard_config="$guard_config_dir/config.json"
+mkdir -p "$guard_config_dir"
+if [ ! -e "$guard_config" ]; then
+	cp examples/config.json "$guard_config"
+fi
+```
+
+Edit the local `config.json`. Set `workspace` to the directory to scan. Set `min_free_gib` and `target_free_gib` to positive integers, with the target equal to or higher than the minimum. The minimum starts cleanup, and the target tells the guard when to stop trying new candidates.
+
+Add exact paths relative to `workspace` to either cleanup allowlist. Each allowlist is optional.
+
+- `cargo_projects` lists Cargo project directories whose `target/debug` trees you can rebuild. Set `cargo` to an absolute executable path if the scheduler or clients need a custom Cargo binary.
+- `disposable_paths` lists directories you can recreate in full, such as Next.js `.next`, Swift `.build`, or `node_modules` in a project with a lockfile.
+
+Verify that the guard reads your config and reports the volume's free space.
+
+```sh
+python3 storage_guard.py --config "$guard_config" status
+```
+
+## Register the local MCP server
+
+Install the MCP dependency in a virtual environment. Run these commands from the repository root.
+
+```sh
+mcp_venv="$HOME/.local/share/workspace-storage-guard/mcp-venv"
+python3 -m venv "$mcp_venv"
+mcp_python="$mcp_venv/bin/python"
+"$mcp_python" -m pip install -r requirements-mcp.txt
+mcp_server="$PWD/mcp_server.py"
+guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
+```
+
+Run the command for each client you use. In Hermes, enable all three tools when prompted.
+
+```sh
+hermes mcp add workspace-storage-guard --command "$mcp_python" --args "$mcp_server" --config "$guard_config"
+claude mcp add --scope user --transport stdio workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$guard_config"
+copilot mcp add --timeout 300000 workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$guard_config"
+codex mcp add workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$guard_config"
+```
+
+For Codex, add `tool_timeout_sec = 300` under the generated `[mcp_servers.workspace-storage-guard]` section in your Codex config.
+
+Start a fresh agent session and ask the agent to call `storage_status` on `workspace-storage-guard`. Look for the free-space reading and thresholds from the CLI status check. Each client launches its MCP server over stdio. Keep the checkout and virtual environment at the registered paths.
+
+## Connect agent hooks
+
+Replace `/absolute/path/to/python3` and `/absolute/path/to/storage_guard.py` with your actual paths. Quote each path in the command if it contains spaces. Add `--config /absolute/path/to/config.json` before `hook` if the agent runs with a different config home. Merge the entries into existing settings and retain any current hooks.
+
+### Hermes Agent
+
+Add the following to `~/.hermes/config.yaml`. Launch Hermes interactively and approve the displayed command. Run `hermes hooks test pre_tool_call --for-tool terminal` to exercise the hook.
+
+```yaml
+hooks:
+  pre_tool_call:
+    - command: '/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook hermes'
+      timeout: 300
+      fail_closed: true
+```
+
+### Claude Code
+
+Merge into `~/.claude/settings.json` and start a fresh session. [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "hooks": [{"type": "command", "command": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook claude", "timeout": 300}]
+    }]
+  }
+}
+```
+
+### GitHub Copilot CLI
+
+Save as `~/.copilot/hooks/workspace-storage-guard.json` and start a fresh session. Run `copilot help hooks` to check the hook format for your version.
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [{"type": "command", "bash": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook copilot", "timeoutSec": 300}]
+  }
+}
+```
+
+### Codex
+
+Merge into `~/.codex/hooks.json`. In a new Codex session, open `/hooks`, review the command, and trust it. Codex dispatches `PreToolUse` for supported calls such as shell execution and `apply_patch`. [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "hooks": [{"type": "command", "command": "/absolute/path/to/python3 /absolute/path/to/storage_guard.py hook codex", "timeout": 300}]
+    }]
+  }
+}
+```
+
+## Schedule background checks on macOS
+
+Copy the example [LaunchAgent plist](../examples/io.github.workspace-storage-guard.plist) into `~/Library/LaunchAgents`. If you already installed the LaunchAgent, edit your installed copy.
+
+```sh
+guard_plist="$HOME/Library/LaunchAgents/io.github.workspace-storage-guard.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+if [ ! -e "$guard_plist" ]; then
+	cp examples/io.github.workspace-storage-guard.plist "$guard_plist"
+fi
+```
+
+Edit the installed plist and replace the Python and script paths with absolute paths. If your config lives outside the default location, add `--config` and the absolute config path as two items before `background` in `ProgramArguments`.
+
+Validate and load the LaunchAgent from your macOS login session. To reload an existing job after editing the plist, run `launchctl bootout "gui/$(id -u)/io.github.workspace-storage-guard"` before `bootstrap`.
+
+```sh
+plutil -lint "$guard_plist"
+launchctl bootstrap "gui/$(id -u)" "$guard_plist"
+launchctl print "gui/$(id -u)/io.github.workspace-storage-guard"
+```
+
+The sample runs at sign-in and every five minutes while you are signed in. The `background` command skips a run when another guard holds the cleanup lock. On Linux, schedule `python3 /absolute/path/to/storage_guard.py background` with your user scheduler.
+
+## Uninstall
+
+Remove the MCP server entry and guard hook from each client you configured. On macOS, unload the LaunchAgent before deleting its plist.
+
+```sh
+launchctl bootout "gui/$(id -u)/io.github.workspace-storage-guard"
+```

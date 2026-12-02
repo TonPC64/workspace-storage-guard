@@ -34,7 +34,7 @@ class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
                 "disposable_paths": [".cache"],
             }))
             server = StdioServerParameters(command=sys.executable, args=[
-                str(Path(__file__).resolve().with_name("mcp_server.py")), "--config", str(config),
+                str(Path(__file__).resolve().parents[1] / "mcp_server.py"), "--config", str(config),
             ], cwd=str(workspace))
             async with stdio_client(server) as (read, write), ClientSession(read, write, 20) as session:
                 await session.initialize()
