@@ -30,6 +30,25 @@ python3 storage_guard.py --config "$guard_config" status
 
 ## Register the local MCP server
 
+### Run with uvx
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and create the local config above. Each client starts the server from the same GitHub release using `uvx`. Run the command for each client you use. In Hermes, enable all three tools when prompted.
+
+```sh
+uvx_bin="$(command -v uvx)"
+guard_source='git+https://github.com/TonPC64/workspace-storage-guard.git@v0.1.0'
+guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
+
+hermes mcp add workspace-storage-guard --command "$uvx_bin" --args --from "$guard_source" workspace-storage-guard --config "$guard_config"
+claude mcp add --scope user --transport stdio workspace-storage-guard -- "$uvx_bin" --from "$guard_source" workspace-storage-guard --config "$guard_config"
+copilot mcp add --timeout 300000 workspace-storage-guard -- "$uvx_bin" --from "$guard_source" workspace-storage-guard --config "$guard_config"
+codex mcp add workspace-storage-guard -- "$uvx_bin" --from "$guard_source" workspace-storage-guard --config "$guard_config"
+```
+
+If the server is already registered, update its command and arguments in the client settings. The first launch needs access to GitHub and PyPI to install the server and its dependencies. Hooks and the LaunchAgent use `storage_guard.py` from a checkout.
+
+### Run from a checkout
+
 Install the MCP dependency in a virtual environment. Run these commands from the repository root.
 
 ```sh
@@ -50,9 +69,13 @@ copilot mcp add --timeout 300000 workspace-storage-guard -- "$mcp_python" "$mcp_
 codex mcp add workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$guard_config"
 ```
 
+Keep the checkout and virtual environment at the registered paths.
+
+### Verify the connection
+
 For Codex, add `tool_timeout_sec = 300` under the generated `[mcp_servers.workspace-storage-guard]` section in your Codex config.
 
-Start a fresh agent session and ask the agent to call `storage_status` on `workspace-storage-guard`. Look for the free-space reading and thresholds from the CLI status check. Each client launches its MCP server over stdio. Keep the checkout and virtual environment at the registered paths.
+Start a fresh agent session and ask the agent to call `storage_status` on `workspace-storage-guard`. Look for the free-space reading and thresholds from the CLI status check. Each client launches its MCP server over stdio.
 
 ## Connect agent hooks
 

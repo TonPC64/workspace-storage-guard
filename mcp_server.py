@@ -80,9 +80,13 @@ async def serve(config):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     config = parser.parse_args().config.expanduser().absolute()
     os.chdir("/")  # Starting in a Git checkout would make the guard treat it as in use.
     asyncio.run(serve(config))
+
+
+if __name__ == "__main__":
+    main()

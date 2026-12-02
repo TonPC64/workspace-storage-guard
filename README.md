@@ -1,22 +1,29 @@
 # Workspace Storage Guard
 
-Check free space on the volume that holds your workspace. Find large directories and reclaim generated files from projects you put on an allowlist.
+Workspace Storage Guard is a local MCP server and command-line tool for software developers on macOS and Linux. It reports free space on your workspace volume, ranks directories by disk usage, and reclaims generated files you explicitly allowlist, including Cargo debug output, build caches, and `node_modules`.
 
-Run the guard from your terminal or connect its local MCP server to Hermes Agent, Claude Code, GitHub Copilot CLI, and Codex. Use agent hooks and a macOS LaunchAgent to check storage automatically.
+## Connect your agent
 
-- Create your config, register MCP clients, and schedule background checks. [Set up Workspace Storage Guard](docs/setup.md)
-- Check space, diagnose large directories, and force cleanup from an agent or terminal. [Use Workspace Storage Guard](docs/usage.md)
+Install `uv`, then create a local config from `examples/config.json` and set your workspace, free-space thresholds, and cleanup allowlists. Register the server with Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. [Setup guide](docs/setup.md)
 
-## Repository layout
-
-- [`storage_guard.py`](storage_guard.py) is the command-line entry point for the guard, hooks, and scheduler.
-- [`mcp_server.py`](mcp_server.py) is the local MCP entry point.
-- [`docs/`](docs/) contains the setup and usage guides.
-- [`examples/`](examples/) contains the sample config and macOS LaunchAgent.
-- [`tests/`](tests/) contains the CLI and MCP tests.
-
-Run the tests from the repository root. Use the MCP virtual environment's Python to include the MCP test.
+For example, register it in Codex using the GitHub release.
 
 ```sh
-python3 -m unittest -v
+codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
+  --from git+https://github.com/TonPC64/workspace-storage-guard.git@v0.1.0 \
+  workspace-storage-guard
 ```
+
+Start a fresh agent session and ask it to call `storage_status`.
+
+## Check and reclaim space
+
+- `storage_status` reports free space and your cleanup thresholds.
+- `scan_storage` ranks the largest directories in your workspace.
+- `restore_storage` reclaims eligible generated output when free space drops below your minimum. Pass `{"force": true}` to clean eligible output regardless of free space.
+
+Your workspace path and allowlists live in a per-user local config. Scan results include local paths and may be shared with your agent’s model provider. [Usage guide](docs/usage.md)
+
+## Automate checks
+
+Run Storage Guard from the terminal, add a hook to your agent, or schedule it with a macOS LaunchAgent. The example LaunchAgent runs at sign-in and every five minutes. [Hook and LaunchAgent setup](docs/setup.md#connect-agent-hooks)

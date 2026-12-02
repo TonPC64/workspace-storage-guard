@@ -1,0 +1,3 @@
+include AGENTS.md docs/setup.md docs/usage.md
+include examples/config.json examples/io.github.workspace-storage-guard.plist
+include tests/__init__.py
