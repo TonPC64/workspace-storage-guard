@@ -190,3 +190,40 @@ Remove the MCP server entry and guard hook from each client you configured. On m
 ```sh
 launchctl bootout "gui/$(id -u)/io.github.workspace-storage-guard"
 ```
+
+## Publish a release to PyPI
+
+On the first upload, create an account-scoped [PyPI API token](https://pypi.org/manage/account/token/). From the repository checkout, run `gh secret set PYPI_API_TOKEN` and paste the token at the prompt. Once the project exists on PyPI, you can replace the secret with a project-scoped token.
+
+If you keep the token in `~/.pypirc`, store it as `password` under `[pypi]` and restrict the file with `chmod 600 ~/.pypirc`. Run this from the repository to copy the token into the GitHub Actions secret without printing it.
+
+```sh
+python3 - <<'PY'
+from configparser import ConfigParser
+from pathlib import Path
+import subprocess
+
+config = ConfigParser(interpolation=None)
+config.read(Path.home() / '.pypirc')
+token = config.get('pypi', 'password', fallback='').strip()
+if not token.startswith('pypi-'):
+    raise SystemExit('Add your PyPI API token as password under [pypi] in ~/.pypirc')
+subprocess.run(['gh', 'secret', 'set', 'PYPI_API_TOKEN'], input=token, text=True, check=True)
+PY
+```
+
+For each new version, update `project.version` in `pyproject.toml`, push the commit and its matching `v<version>` tag, then publish the GitHub release for that tag. The [Publish to PyPI workflow](../.github/workflows/release.yml) builds the wheel and source distribution from the tag, checks the installed MCP command, and uploads both files to PyPI.
+
+To publish an existing tag whose release predates the workflow, run it manually from `main`.
+
+```sh
+gh workflow run release.yml --ref main -f tag=v0.1.0
+```
+
+After the workflow succeeds, check the package from the public index.
+
+```sh
+uvx workspace-storage-guard@0.1.0 --help
+```
+
+[Astral guide to building and publishing a package](https://docs.astral.sh/uv/guides/package/#building-and-publishing-a-package)

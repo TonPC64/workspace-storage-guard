@@ -27,3 +27,5 @@ Your workspace path and allowlists live in a per-user local config. Scan results
 ## Automate checks
 
 Run Storage Guard from the terminal, add a hook to your agent, or schedule it with a macOS LaunchAgent. The example LaunchAgent runs at sign-in and every five minutes. [Hook and LaunchAgent setup](docs/setup.md#connect-agent-hooks)
+
+[Publish a release to PyPI](docs/setup.md#publish-a-release-to-pypi)
