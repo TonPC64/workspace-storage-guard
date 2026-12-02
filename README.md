@@ -2,18 +2,20 @@
 
 Workspace Storage Guard is a local MCP server and command-line tool for software developers on macOS and Linux. It reports free space, ranks workspace directories by size, and reclaims allowlisted build output such as Cargo debug artifacts, Next.js caches, and `node_modules`. Optional cleanup covers developer caches and unused container resources on Rancher Desktop, Colima, Docker Desktop, Podman, and Kiri.
 
-## Connect your agent
+## Install from PyPI
 
-Install `uv`, then create a local config from `examples/config.json` and set your workspace, free-space thresholds, and cleanup allowlists. Register the server with Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. [Setup guide](docs/setup.md)
+Install uv and create your local config. Then run the published MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. [Setup guide](docs/setup.md)
 
 For example, register it in Codex using the package from PyPI.
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
-  workspace-storage-guard@0.4.1
+	--default-index https://pypi.org/simple workspace-storage-guard@0.4.1
 ```
 
 Start a fresh agent session and ask it to call `storage_status`.
+
+For terminal commands, hooks, or the macOS LaunchAgent, install a persistent copy with `uv tool install`. [Install the CLI](docs/setup.md#install-the-cli-with-uv)
 
 ## Check and reclaim space
 

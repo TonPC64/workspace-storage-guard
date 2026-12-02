@@ -6,7 +6,11 @@
 2. Register the MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. Your client installs the public PyPI package and launches it over stdio. [Client registration commands](setup.md#run-with-uvx) · [Switch an existing registration](setup.md#switch-an-existing-registration-to-uvx)
 3. Start a new agent session and paste the `storage_status` prompt below. The reply should show the free space and both cleanup thresholds.
 
-The terminal examples below run from the repository root and use your default config. For a config at a different path, put `--config /path/to/config.json` before the subcommand.
+For the terminal examples, install the CLI from PyPI and set the path to its Python interpreter in your shell. The examples use your default config. For a custom config, add `--config /path/to/config.json` before the subcommand. [Install the CLI](setup.md#install-the-cli-with-uv)
+
+```sh
+guard_python="$(uv tool dir)/workspace-storage-guard/bin/python"
+```
 
 ## Check free space
 
@@ -15,7 +19,7 @@ The terminal examples below run from the repository root and use your default co
 The disk reading covers the volume that holds your configured workspace. If you enable memory checks, high-memory warnings include local process names and resident sizes. If you enable container checks, status also reports available storage data for the selected container runtime.
 
 ```sh
-python3 storage_guard.py status
+"$guard_python" -I -m storage_guard status
 ```
 
 ## Find large directories
@@ -25,7 +29,7 @@ python3 storage_guard.py status
 The tool reports up to 20 directories, ranked by disk usage, at most two levels below the workspace root. Totals include descendants. The output includes local paths, which your client may include in its history or send to its model provider. Use the terminal command to view those paths locally.
 
 ```sh
-python3 storage_guard.py scan
+"$guard_python" -I -m storage_guard scan
 ```
 
 ## Reclaim storage
@@ -35,7 +39,7 @@ python3 storage_guard.py scan
 When free space is below `min_free_gib`, the guard tries the Cargo allowlist first and then `disposable_paths`. It stops when it reaches `target_free_gib` or runs out of candidates.
 
 ```sh
-python3 storage_guard.py guard
+"$guard_python" -I -m storage_guard guard
 ```
 
 ### Force cleanup
@@ -45,7 +49,7 @@ Review your allowlists first. Forced cleanup can remove every eligible directory
 > Call `restore_storage` on `workspace-storage-guard` with `{"force": true}` to reclaim eligible generated files regardless of current free space.
 
 ```sh
-python3 storage_guard.py guard --force
+"$guard_python" -I -m storage_guard guard --force
 ```
 
 Forced cleanup still uses the cleanup lock and the same eligibility checks. The free-space target still applies to global caches and container cleanup. With `"hook_mode": "enforce"`, use the three MCP storage tools if the pre-tool hook blocks regular agent calls below the minimum.
@@ -89,7 +93,7 @@ For Docker Desktop, OrbStack, and Kiri, a read-only warning depends on an explic
 
 - Check that the directory is on an allowlist and on the workspace volume. Cleanup requires a Git-ignored directory with zero tracked files inside and a path free of symlinks.
 - For Cargo cleanup, check for a Cargo manifest and cache marker. Let running Cargo, `rustc`, and `rustdoc` processes finish. Cargo cleanup targets `target/debug` and preserves release, documentation, and cross-compiled outputs.
-- For `disposable_paths`, wait until the directory and its contents have gone 24 hours without changes. The guard skips directories with nested Git metadata or a process owned by you whose working directory is inside the checkout. To clean a listed checkout, leave that checkout in your shells and agent sessions before retrying. Use the absolute script path if you run the CLI from elsewhere.
+- For `disposable_paths`, wait until the directory and its contents have gone 24 hours without changes. The guard skips directories with nested Git metadata or a process owned by you whose working directory is inside the checkout. To clean a listed checkout, leave that checkout in your shells and agent sessions before retrying.
 
 A process can reopen generated files after the guard checks them or use them from another directory. Add directories to your allowlist only if you can recreate their entire contents.
 
