@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +55,52 @@ class StorageGuardTest(unittest.TestCase):
         self.debug.rename(self.root / "outside")
         self.debug.symlink_to(self.root / "outside", target_is_directory=True)
         self.assertFalse(guard.eligible(self.project, device))
+
+    def test_disposable_paths_cannot_overlap_cargo_targets(self):
+        self.config.write_text(json.dumps({
+            "workspace": str(self.root), "min_free_gib": 40, "target_free_gib": 60,
+            "cargo_projects": ["example"], "disposable_paths": ["example/TARGET/debug"],
+        }))
+        with self.assertRaisesRegex(guard.GuardError, "overlaps a Cargo target"):
+            guard.read_config(self.config)
+
+    @unittest.skipUnless(shutil.which("lsof"), "lsof unavailable")
+    def test_reclaims_stale_ignored_output_without_cargo(self):
+        cache = self.project / "node_modules"
+        cache.mkdir()
+        (self.project / ".gitignore").write_text("/target/\n/node_modules/\n")
+        (cache / "contents").touch()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").touch()
+        (cache / "link").symlink_to(outside, target_is_directory=True)
+        deadline = time.monotonic() + 30
+        device = self.root.stat().st_dev
+        with self.assertRaisesRegex(guard.GuardError, "past 24 hours"):
+            guard.clean_generated(cache, device, deadline)
+        old = time.time() - 2 * 86400
+        (cache / ".git").touch()
+        for file in [cache, *cache.iterdir()]:
+            os.utime(file, (old, old), follow_symlinks=False)
+        with self.assertRaisesRegex(guard.GuardError, "Git metadata"):
+            guard.clean_generated(cache, device, deadline)
+        (cache / ".git").unlink()
+        os.utime(cache, (old, old))
+        with subprocess.Popen(["sleep", "10"], cwd=self.project) as running:
+            try:
+                with self.assertRaisesRegex(guard.GuardError, "process is working"):
+                    guard.clean_generated(cache, device, deadline)
+            finally:
+                running.terminate()
+        with patch.object(guard, "free_bytes", side_effect=lambda _: (
+                30 if cache.exists() else 65) * guard.GIB):
+            output = guard.recover(self.config, self.root, 40 * guard.GIB, 60 * guard.GIB,
+                                   [Path("example")], Path("/missing/cargo"), False,
+                                   [Path("example/node_modules")])
+        self.assertIn("65.0 GiB", output)
+        self.assertFalse(cache.exists())
+        self.assertTrue((outside / "keep").exists())
+        self.assertTrue(self.debug.exists())
 
     @unittest.skipUnless(shutil.which("cargo"), "Cargo unavailable")
     def test_active_build_defers_and_reports_low_space(self):

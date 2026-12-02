@@ -2,5 +2,6 @@
   "workspace": "~/workspace",
   "min_free_gib": 40,
   "target_free_gib": 60,
-  "cargo_projects": ["my-rust-project"]
+  "cargo_projects": ["my-rust-project"],
+  "disposable_paths": ["my-web-app/.next", "my-web-app/node_modules", "my-swift-project/.build"]
 }

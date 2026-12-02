@@ -1,22 +1,28 @@
 # Workspace Storage Guard
 
-Reclaim Cargo development artifacts when your workspace volume runs low. Run the same guard on a schedule and before tool calls in Hermes Agent, Claude Code, GitHub Copilot CLI, and Codex. The hook waits for cleanup and blocks the tool call if free space stays below the minimum.
+See what takes up space in your workspace and reclaim generated files when its volume runs low. Run the same guard on a schedule and before tool calls in Hermes Agent, Claude Code, GitHub Copilot CLI, and Codex. The hook waits for cleanup and blocks the tool call if free space stays below the minimum.
 
-Requires macOS or Linux, Python 3.9+, Git, `pgrep`, and Cargo supporting `cargo clean --profile dev` and `build.build-dir`. The background job example uses macOS `launchd`.
+Requires macOS or Linux, Python 3.9+ and Git. `disposable_paths` uses `lsof` and `find`. Cargo cleanup uses `pgrep` and Cargo supporting `cargo clean --profile dev` and `build.build-dir`. The scheduler example uses macOS `launchd`.
 
 ## Set up the guard
 
-Clone this repository to a trusted location and copy `config.example.json` to `${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json`. Set `workspace` and list Cargo project directories relative to it. Opt in only where the entire `target/debug` tree is disposable. If Cargo is outside the hook's or scheduler's `PATH`, add a `cargo` key with the absolute executable path.
+Clone this repository to a trusted location and copy `config.example.json` to `${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json`. Set `workspace` and configure exact paths relative to it. Both allowlists are optional.
+
+- `cargo_projects` takes Cargo project directories whose entire `target/debug` tree is disposable. Add a `cargo` key with the absolute executable path if your hooks or scheduler need it.
+- `disposable_paths` takes generated directories you can recreate, such as `node_modules` with a lockfile, Next.js `.next`, Swift `.build`, or a project-local package cache. Listing a directory opts its entire tree into deletion. After cleanup, reinstall dependencies with your package manager or rebuild the output as needed.
 
 ```sh
 python3 storage_guard.py status
+python3 storage_guard.py scan
 python3 storage_guard.py guard
 python3 -m unittest -v
 ```
 
-`status` prints free space and thresholds. `guard` starts cleanup below `min_free_gib` and tries allowlisted projects in order until it reaches `target_free_gib` or runs out of candidates. Tool calls can proceed once free space reaches the minimum and the cleanup lock is released.
+`scan` reports free space on the workspace volume and the largest directory totals, grouped up to two levels deep. Directory totals include their descendants. `guard` starts cleanup below `min_free_gib` and tries Cargo projects, then other listed paths, until it reaches `target_free_gib` or runs out of candidates. Tool calls can proceed once free space reaches the minimum and the cleanup lock is released.
 
-Each candidate must have a real Cargo manifest and cache marker, an ignored `target/debug` directory on the workspace volume, and zero tracked files under that directory. The guard invokes Cargo with both output paths pinned to that project's `target`. Release, documentation, cross-compiled outputs, and package caches are outside the cleanup scope. Cleanup defers while Cargo, `rustc`, or `rustdoc` is running. A build started independently just after that process check can still race cleanup. Resume the blocked tool call after the build finishes or after freeing enough space another way.
+Cleanup requires a Git-ignored directory on the workspace volume with zero tracked files under it and a path free of symlinks. Cargo cleanup also checks for a manifest and cache marker, pins both Cargo output paths, and defers while Cargo, `rustc`, or `rustdoc` is running. It preserves release, documentation, and cross-compiled outputs.
+
+For `disposable_paths`, cleanup also checks for nested Git metadata, changes in the past 24 hours, and running processes owned by your user with a working directory inside the checkout. It stays on the workspace volume and skips symlink targets. Run `guard` from outside the checkout if you want to clean its outputs. A process using the files from another directory or starting just after the check can still race cleanup, so list directories whose loss is acceptable.
 
 ## Connect agent hooks
 
