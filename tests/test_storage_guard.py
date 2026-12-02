@@ -343,10 +343,65 @@ class StorageGuardTest(unittest.TestCase):
             with patch.dict(os.environ, {"COLIMA_HOME": str(colima_home), "DOCKER_HOST": ""}), \
                     patch.object(guard.sys, "platform", "darwin"), \
                     patch.object(guard.shutil, "which", side_effect=lambda tool: "/bin/" + tool), \
-                    patch.object(guard, "run_local", side_effect=["colima-dev", f"unix://{socket_path}"]):
+                    patch.object(guard, "run_local", side_effect=["custom-context", f"unix://{socket_path}"]):
                 _, vm, runtime = guard.local_docker(time.monotonic() + 30)
             self.assertEqual(vm, ["/bin/colima", "--profile", "dev", "ssh", "--"])
             self.assertEqual(runtime, "Colima")
+
+    def test_desktop_status_reports_allocated_disk_blocks_for_the_active_socket(self):
+        cases = (
+            ("Docker Desktop", ".docker/run/docker.sock",
+             "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"),
+            ("OrbStack", ".orbstack/run/docker.sock",
+             "Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img"),
+        )
+        deadline = time.monotonic() + 30
+        for name, socket_location, disk_location in cases:
+            with self.subTest(runtime=name), tempfile.TemporaryDirectory(dir="/tmp") as temp, \
+                    socket.socket(socket.AF_UNIX) as endpoint:
+                home = Path(temp).resolve()
+                socket_path = home / socket_location
+                socket_path.parent.mkdir(parents=True)
+                endpoint.bind(str(socket_path))
+                alias = home / "docker.sock"
+                alias.symlink_to(socket_path)
+                disk = home / disk_location
+                disk.parent.mkdir(parents=True)
+                with disk.open("wb") as file:
+                    file.truncate(8 * guard.GIB)
+                with patch.dict(os.environ, {"DOCKER_HOST": ""}), \
+                        patch.object(Path, "home", return_value=home), \
+                        patch.object(guard.sys, "platform", "darwin"), \
+                        patch.object(guard.shutil, "which", return_value="/bin/docker"), \
+                        patch.object(guard, "run_local", side_effect=[
+                            "default", f"unix://{alias}", "engine usage table", "engine usage table",
+                        ]):
+                    runtime = guard.local_docker(deadline)
+                    self.assertEqual(runtime, (["/bin/docker", "--host", f"unix://{socket_path}"], [], name))
+                    result = guard.container_status(runtime, "docker", deadline)
+                    self.assertIn(f"{name} VM disk occupies 0.0 GiB on macOS.", result)
+                    self.assertIn("engine usage table", result)
+                    disk.unlink()
+                    result = guard.container_status(runtime, "docker", deadline)
+                    self.assertIn("engine usage table", result)
+                    self.assertNotIn("VM disk occupies", result)
+
+    def test_rancher_finds_rdctl_in_its_user_bin_directory(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as endpoint:
+            home = Path(temp).resolve()
+            socket_path = home / ".rd/docker.sock"
+            rdctl = home / ".rd/bin/rdctl"
+            rdctl.parent.mkdir(parents=True)
+            rdctl.touch(mode=0o700)
+            endpoint.bind(str(socket_path))
+            with patch.dict(os.environ, {"DOCKER_HOST": "", "PATH": str(rdctl.parent.parent)}), \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.object(guard.sys, "platform", "darwin"), \
+                    patch.object(guard, "run_local", side_effect=["default", f"unix://{socket_path}"]):
+                (rdctl.parent.parent / "docker").touch(mode=0o700)
+                _, vm, runtime = guard.local_docker(time.monotonic() + 30)
+            self.assertEqual(vm, [str(rdctl), "shell"])
+            self.assertEqual(runtime, "Rancher Desktop")
 
     def test_podman_machine_pins_a_local_socket_and_rejects_remote_override(self):
         deadline = time.monotonic() + 30
@@ -369,11 +424,22 @@ class StorageGuardTest(unittest.TestCase):
                 run.assert_not_called()
 
     def test_kiri_status_reports_host_disk_usage(self):
+        cli = ["docker", "--host", "unix:///tmp/kiri.sock"]
         with patch.object(guard.shutil, "which", return_value="/bin/kiri"), \
-                patch.object(guard, "run_local", return_value="Taken on macOS   3.0 GB\n") as run:
-            result = guard.container_status((["docker"], [], "Kiri"), "docker", time.monotonic() + 30)
-        self.assertEqual(run.call_args.args[0], ["/bin/kiri", "storage", "status"])
+                patch.object(guard, "run_local", side_effect=["Taken on macOS   3.0 GB\n", "engine usage"]) as run:
+            result = guard.container_status((cli, [], "Kiri"), "docker", time.monotonic() + 30)
+        status, usage = run.call_args_list
+        self.assertEqual(status.args[0], ["/bin/kiri", "storage", "status"])
+        self.assertEqual(status.kwargs["env"]["KIRI_SOCKET"], "/tmp/kiri.sock")
+        self.assertEqual(usage.args[0], [*cli, "system", "df"])
         self.assertIn("Taken on macOS   3.0 GB", result)
+
+    def test_container_status_reports_engine_read_only_errors(self):
+        cli = ["docker", "--host", "unix:///tmp/docker.sock"]
+        error = subprocess.CalledProcessError(1, cli, stderr="mkdir /var/lib/docker: Read-only file system")
+        with patch.object(guard, "run_local", side_effect=error):
+            result = guard.container_status((cli, [], "OrbStack"), "docker", time.monotonic() + 30)
+        self.assertIn("read-only. Free host space, then restart OrbStack.", result)
 
     def test_container_status_reports_vm_usage_and_emergency_read_only(self):
         runtime = (["docker"], ["rdctl", "shell"], "Rancher Desktop")
@@ -399,6 +465,39 @@ class StorageGuardTest(unittest.TestCase):
             result = guard.clean_containers(self.root, 3 * guard.GIB, {}, time.monotonic() + 30)
         run.assert_not_called()
         self.assertIn("read-only", result[0])
+
+    def test_container_cleanup_stops_at_first_read_only_engine_error(self):
+        cli = ["docker", "--host", "unix:///tmp/kiri.sock"]
+        commands = [["info", "--format", "{{.DockerRootDir}}"], ["system", "df"], ["image", "prune", "-f"]]
+        successful = ["/var/lib/docker", "engine usage"]
+        for index, command in enumerate(commands):
+            error = subprocess.CalledProcessError(1, [*cli, *command], stderr="read-only file system")
+            with self.subTest(command=command), patch.object(guard, "local_docker", return_value=(cli, [], "Kiri")), \
+                    patch.object(guard, "free_bytes", return_value=guard.GIB), \
+                    patch.object(guard, "run_local", side_effect=[*successful[:index], error]) as run:
+                result = guard.clean_containers(self.root, 3 * guard.GIB, {}, time.monotonic() + 30)
+            self.assertIn("read-only. Free host space, then restart Kiri.", result[0])
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                [*cli, *called] for called in commands[:index + 1]
+            ])
+
+    def test_kiri_reclaims_host_space_after_allowlisted_prunes(self):
+        cli = ["docker", "--host", "unix:///tmp/kiri.sock"]
+        with patch.object(guard, "local_docker", return_value=(cli, [], "Kiri")), \
+                patch.object(guard.shutil, "which", return_value="/bin/kiri"), \
+                patch.object(guard, "free_bytes", return_value=guard.GIB), \
+                patch.object(guard, "run_local", side_effect=["/var/lib/docker", "engine usage", "", "", ""]) as run:
+            result = guard.clean_containers(self.root, 3 * guard.GIB, {}, time.monotonic() + 30)
+        self.assertEqual(result, [])
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            [*cli, "info", "--format", "{{.DockerRootDir}}"],
+            [*cli, "system", "df"],
+            [*cli, "image", "prune", "-f"],
+            [*cli, "builder", "prune", "-f"],
+            ["/bin/kiri", "storage", "reclaim"],
+        ])
+        self.assertEqual(run.call_args.kwargs["env"]["KIRI_SOCKET"], "/tmp/kiri.sock")
+        self.assertEqual(run.call_args.kwargs["limit"], 30)
 
     def test_container_cleanup_only_prunes_opted_in_resources_and_trims_verified_mount(self):
         runtime = (["docker"], ["colima", "--profile", "dev", "ssh", "--"], "Colima")

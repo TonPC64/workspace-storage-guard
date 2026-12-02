@@ -72,13 +72,15 @@ After workspace and cache cleanup, the guard prunes dangling images and, on Dock
 
 | Runtime | Status and host disk reclamation |
 | --- | --- |
-| Rancher Desktop in Docker (Moby) mode | Uses `rdctl shell` to check guest disk usage and detect read-only mounts. Can trim a verified writable ext4 data mount. |
+| Rancher Desktop in Docker (Moby) mode | Uses `rdctl shell` to check guest disk usage and detect read-only mounts. Can trim a verified writable ext4 data mount. Looks for `rdctl` on `PATH` and in `~/.rd/bin`. |
 | Colima in Docker mode | Uses the active Colima profile's socket and `colima ssh` for guest disk usage, read-only detection, and verified ext4 trim. |
-| Docker Desktop, OrbStack, and other local Docker setups | Uses `docker system df` for engine usage. The runtime manages host disk reclamation. |
+| Docker Desktop | Shows engine usage and allocated space for the default `Docker.raw` on macOS, when accessible. Docker Desktop reclaims host space after images are removed. For manual reclamation, see the [Docker Desktop storage FAQ](https://docs.docker.com/desktop/troubleshoot-and-support/faqs/macfaqs/#where-does-docker-desktop-store-linux-containers-and-images). |
+| OrbStack | Shows engine usage and allocated space for the default sparse `data.img` on macOS, when accessible. [OrbStack reclaims host space automatically](https://docs.orbstack.dev/faq#why-is-there-an-8-tb-data-file). |
 | Podman | On macOS, checks disk usage and read-only state on the running machine. Can trim a verified writable ext4 data mount. Other filesystems and local Linux installs use their own space reclamation. |
-| Kiri | Uses `kiri storage status` for macOS disk usage when the Kiri context is active. To explicitly return space from its VM disk to macOS, run `kiri storage reclaim`. |
+| Kiri | Uses `kiri storage status` for macOS disk usage. If free space is still below the target after pruning, runs `kiri storage reclaim` against the same socket. [Kiri storage docs](https://docs.runkiri.com/docker/storage/) |
+| Other local Docker setups | Shows engine usage with `docker system df`. |
 
-If the guard reports a read-only VM disk, free space on the host and restart the VM before retrying.
+For Docker Desktop, OrbStack, and Kiri, a read-only warning depends on an explicit filesystem error from the runtime. If the guard detects a read-only store, it skips any remaining container cleanup. Free space on the host, restart the affected VM, then retry.
 
 ## Check why a directory was skipped
 

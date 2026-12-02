@@ -35,9 +35,18 @@ MCP_TOOLS = {
     "scan_storage": "scan",
     "restore_storage": "guard",
 }
+# shortcut: default disk locations only, consult vendor settings if relocated disks need reporting.
+DESKTOP_DISKS = {
+    "Docker Desktop": "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+    "OrbStack": "Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img",
+}
 
 
 class GuardError(Exception):
+    pass
+
+
+class ReadOnlyContainerStore(Exception):
     pass
 
 
@@ -341,23 +350,28 @@ def local_docker(deadline):
         home = Path.home().resolve()
         if socket == (home / ".kiri/run/docker.sock").resolve():
             restart = "Kiri"
-        if socket == home / ".rd/docker.sock":
-            rdctl = shutil.which("rdctl")
+        elif socket == home / ".docker/run/docker.sock":
+            restart = "Docker Desktop"
+        elif socket == home / ".orbstack/run/docker.sock":
+            restart = "OrbStack"
+        elif socket == home / ".rd/docker.sock":
+            restart = "Rancher Desktop"
+            rdctl = shutil.which("rdctl") or shutil.which("rdctl", path=str(home / ".rd/bin"))
             if rdctl:
                 vm = [rdctl, "shell"]
-                restart = "Rancher Desktop"
-        profile = "default" if context == "colima" else context.removeprefix("colima-")
-        if (context == "colima" or context.startswith("colima-")) and re.fullmatch(r"[a-zA-Z0-9][\w.-]*", profile):
-            colima = shutil.which("colima")
+        else:
             colima_home = Path(os.environ.get("COLIMA_HOME") or home / ".colima")
             if not colima_home.is_absolute() or not colima_home.is_dir():
                 colima_home = home / ".colima"
                 config_home = os.environ.get("XDG_CONFIG_HOME")
                 if not colima_home.is_dir() and config_home and Path(config_home).is_absolute():
                     colima_home = Path(config_home) / "colima"
-            if colima and socket == colima_home.resolve() / profile / "docker.sock":
-                vm = [colima, "--profile", profile, "ssh", "--"]
+            profile = socket.parent.name
+            if (socket.name == "docker.sock" and socket.parent.parent == colima_home.resolve()
+                    and re.fullmatch(r"[a-zA-Z0-9][\w.-]*", profile)):
                 restart = "Colima"
+                if colima := shutil.which("colima"):
+                    vm = [colima, "--profile", profile, "ssh", "--"]
     # Use the inspected local socket even if the context is switched or edited mid-run.
     return [docker, "--host", f"unix://{socket}"], vm, restart
 
@@ -388,10 +402,19 @@ def local_container_runtime(engine, deadline):
     return [podman, "--url", f"unix://{socket}"], [podman, "machine", "ssh", name], f"Podman machine {name}"
 
 
+def run_container(command, deadline, **kwargs):
+    try:
+        return run_local(command, deadline, **kwargs)
+    except subprocess.CalledProcessError as error:
+        if any("read-only file system" in (output or "").casefold() for output in (error.stderr, error.stdout)):
+            raise ReadOnlyContainerStore from error
+        raise
+
+
 def container_data_root(cli, engine, deadline):
     root_format = "{{.Store.GraphRoot}}" if engine == "podman" else "{{.DockerRootDir}}"
     try:
-        root = run_local([*cli, "info", "--format", root_format], deadline).strip()
+        root = run_container([*cli, "info", "--format", root_format], deadline).strip()
         if re.fullmatch(r"/[a-zA-Z0-9._/-]+", root) and ".." not in Path(root).parts:
             return root
     except (OSError, GuardError, subprocess.SubprocessError):
@@ -424,21 +447,42 @@ def container_mount(vm, root, engine, deadline):
 
 
 def read_only_vm(restart):
-    return f"Container VM disk is read-only. Free host space, then restart {restart}."
+    if restart:
+        return f"Container VM disk is read-only. Free host space, then restart {restart}."
+    return "Container storage is read-only. Free host space and check the container engine's data filesystem."
+
+
+def container_disk_usage(cli, deadline):
+    try:
+        return run_container([*cli, "system", "df"], deadline).rstrip()
+    except (OSError, GuardError, subprocess.SubprocessError):
+        return ""
+
+
+def kiri_storage(cli, operation, deadline, *, limit=8):
+    kiri = shutil.which("kiri") or Path.home() / ".kiri/bin/kiri"
+    return run_container([kiri, "storage", operation], deadline, limit=limit,
+                         env=dict(os.environ, KIRI_SOCKET=cli[-1].removeprefix("unix://"))).rstrip()
 
 
 def container_status(runtime, engine, deadline):
     cli, vm, restart = runtime
+    host_usage = ""
     if restart == "Kiri":
-        kiri = shutil.which("kiri") or Path.home() / ".kiri/bin/kiri"
         try:
-            output = run_local([kiri, "storage", "status"], deadline)
-            if output.strip():
-                return f"Kiri storage usage:\n{output.rstrip()}"
+            output = kiri_storage(cli, "status", deadline)
+            if output:
+                host_usage = f"Kiri storage usage:\n{output}"
+        except ReadOnlyContainerStore:
+            return read_only_vm(restart)
         except (OSError, GuardError, subprocess.SubprocessError):
             pass
     if vm:
-        mount = container_mount(vm, container_data_root(cli, engine, deadline), engine, deadline)
+        try:
+            root = container_data_root(cli, engine, deadline)
+        except ReadOnlyContainerStore:
+            return read_only_vm(restart)
+        mount = container_mount(vm, root, engine, deadline)
         if mount:
             target, read_only, _ = mount
             state = read_only_vm(restart) if read_only else "Container VM data mount is writable."
@@ -449,10 +493,18 @@ def container_status(runtime, engine, deadline):
             except (OSError, GuardError, subprocess.SubprocessError, ValueError, IndexError):
                 return state
     try:
-        output = run_local([*cli, "system", "df"], deadline)
-        return f"{engine.capitalize()} storage usage (VM mount state unavailable):\n{output.rstrip()}"
-    except (OSError, GuardError, subprocess.SubprocessError):
-        return ""
+        output = container_disk_usage(cli, deadline)
+        usage = f"{restart or engine.capitalize()} engine usage (VM mount state unavailable):\n{output}" if output else ""
+    except ReadOnlyContainerStore:
+        usage = read_only_vm(restart)
+    if usage and restart in DESKTOP_DISKS:
+        try:
+            disk = (Path.home() / DESKTOP_DISKS[restart]).stat()
+            if stat.S_ISREG(disk.st_mode):
+                host_usage = f"{restart} VM disk occupies {disk.st_blocks * 512 / GIB:.1f} GiB on macOS."
+        except OSError:
+            pass
+    return "\n".join(filter(None, (host_usage, usage)))
 
 
 def clean_containers(workspace, target, settings, deadline):
@@ -461,7 +513,12 @@ def clean_containers(workspace, target, settings, deadline):
     if not runtime:
         return []
     cli, vm, restart = runtime
-    root = container_data_root(cli, engine, deadline)
+    try:
+        root = container_data_root(cli, engine, deadline)
+        if root and restart and not vm:
+            container_disk_usage(cli, deadline)
+    except ReadOnlyContainerStore:
+        return [read_only_vm(restart)]
     if vm:
         mount = container_mount(vm, root, engine, deadline)
         if mount and mount[1]:
@@ -482,7 +539,9 @@ def clean_containers(workspace, target, settings, deadline):
         if free_bytes(workspace) >= target or time.monotonic() >= deadline:
             return failures
         try:
-            run_local([*cli, *command], deadline, limit=30)
+            run_container([*cli, *command], deadline, limit=30)
+        except ReadOnlyContainerStore:
+            return [*failures, read_only_vm(restart)]
         except (OSError, GuardError, subprocess.SubprocessError):
             failures.append(f"{engine.capitalize()} {command[0]} prune failed.")
     if vm and free_bytes(workspace) < target:
@@ -491,9 +550,18 @@ def clean_containers(workspace, target, settings, deadline):
             failures.append(read_only_vm(restart))
         elif current and current == mount and current[2]:
             try:
-                run_local([*vm, "sudo", "-n", "fstrim", "-v", "--", current[0]], deadline, limit=30)
+                run_container([*vm, "sudo", "-n", "fstrim", "-v", "--", current[0]], deadline, limit=30)
+            except ReadOnlyContainerStore:
+                failures.append(read_only_vm(restart))
             except (OSError, GuardError, subprocess.SubprocessError):
                 failures.append(f"{restart} could not trim its container data mount.")
+    elif restart == "Kiri" and free_bytes(workspace) < target and time.monotonic() < deadline:
+        try:
+            kiri_storage(cli, "reclaim", deadline, limit=30)
+        except ReadOnlyContainerStore:
+            failures.append(read_only_vm(restart))
+        except (OSError, GuardError, subprocess.SubprocessError):
+            failures.append("Kiri could not reclaim VM disk space.")
     return failures
 
 

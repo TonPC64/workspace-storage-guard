@@ -10,7 +10,7 @@ For example, register it in Codex using the package from PyPI.
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
-  workspace-storage-guard@0.3.0
+  workspace-storage-guard@0.4.0
 ```
 
 Start a fresh agent session and ask it to call `storage_status`.
