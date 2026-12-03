@@ -53,3 +53,5 @@ Your workspace path and allowlists live in a per-user local config. Scan results
 Run Storage Guard from the terminal, add advisory hooks to your agents, or schedule checks with a macOS LaunchAgent. The example LaunchAgent runs at sign-in and every five minutes. Enable desktop notifications for low disk space or high memory use. [Hook and LaunchAgent setup](docs/setup.md#connect-agent-hooks)
 
 [Publish a release to PyPI](docs/setup.md#publish-a-release-to-pypi)
+
+[Contributing and running checks](CONTRIBUTING.md)
