@@ -645,13 +645,14 @@ class StorageGuardTest(unittest.TestCase):
         unignored.mkdir()
         old = time.time() - 2 * 86400
         os.utime(stale, (old, old))
-        with patch.object(guard, "free_bytes", side_effect=lambda _: (
+        with patch.object(guard, "directory_bytes", return_value=4 * guard.KIB), \
+                patch.object(guard, "free_bytes", side_effect=lambda _: (
                 35 if stale.exists() else 45) * guard.GIB):
             result = guard.recover(
                 self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False,
                 [Path("example/stale"), Path("example/unignored"), Path("example/absent")],
             )
-        self.assertIn("Cleaned example/stale (+10.0 GiB).", result)
+        self.assertIn("Cleaned example/stale (+4 KiB).", result)
         self.assertIn("Skipped example/unignored: not ignored by Git.", result)
         self.assertNotIn("example/absent", result)
         self.assertFalse(stale.exists())
