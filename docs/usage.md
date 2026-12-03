@@ -12,6 +12,28 @@ For the terminal examples, install the CLI from PyPI and set the path to its Pyt
 guard_python="$(uv tool dir)/workspace-storage-guard/bin/python"
 ```
 
+## How cleanup works
+
+Normal cleanup begins only when free space on the workspace volume is below `min_free_gib`. It tries the configured cleanup options in order, checking free space between candidates. It can stop before reaching the target if candidates are ineligible, actions fail, or the time limit is reached.
+
+```mermaid
+flowchart TD
+    A[Manual request, configured hook,<br/>or scheduled check] --> B{Free space below<br/>the minimum?}
+    B -- No --> C[No normal cleanup]
+    B -- Yes --> D[Clean eligible Cargo debug outputs]
+    D --> E[Clean eligible disposable workspace paths]
+    E --> F[Clean enabled developer caches]
+    F --> G[Clean enabled container resources]
+    G --> H[Report outcome]
+    D -.-> |Target reached| H
+    E -.-> |Target reached| H
+    F -.-> |Target reached| H
+```
+
+For example, with a **40 GiB minimum** and a **60 GiB target**, a normal check at 45 GiB takes no cleanup action. A check at 35 GiB starts cleanup and tries candidates until it reaches 60 GiB or cannot continue. The final free space depends on what is eligible and available to clean.
+
+Only explicitly allowlisted workspace paths are candidates. Cargo and disposable paths have different eligibility checks, described under [why a directory was skipped](#check-why-a-directory-was-skipped). Cache and container cleanup must be enabled separately. Forced cleanup processes all eligible workspace outputs even above the target, while optional caches and containers are only cleaned below the target.
+
 ## Check free space
 
 > Call `storage_status` on `workspace-storage-guard` and show my free space, cleanup threshold, and cleanup target.
