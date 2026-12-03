@@ -657,7 +657,7 @@ class StorageGuardTest(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(unignored.exists())
 
-    def test_partial_delete_is_retryable_when_directory_mtime_is_fresh(self):
+    def test_recent_directory_is_not_eligible_even_with_old_files(self):
         directory = self.project / "node_modules"
         directory.mkdir()
         (directory / "old").touch()
@@ -666,12 +666,27 @@ class StorageGuardTest(unittest.TestCase):
         os.utime(directory, (time.time(), time.time()))
         (self.project / ".gitignore").write_text("/node_modules/\n")
         deadline = time.monotonic() + 30
-        find, reason = guard.check_generated(directory, self.root.stat().st_dev, deadline, b"")
-        self.assertIsNotNone(find)
-        self.assertIsNone(reason)
+        with self.assertRaisesRegex(guard.GuardError, "past 24 hours"):
+            guard.check_generated(directory, self.root.stat().st_dev, deadline, b"")
+
+    def test_lsof_failure_does_not_allow_cleanup(self):
+        directory = self.project / "generated"
+        directory.mkdir()
+        (self.project / ".gitignore").write_text("/generated/\n")
+        old = time.time() - 2 * 86400
+        os.utime(directory, (old, old))
+        with patch.object(guard, "lsof_cwd_snapshot", side_effect=OSError("lsof unavailable")), \
+                patch.object(guard, "free_bytes", return_value=65 * guard.GIB):
+            preview = guard.recover(self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False,
+                                    [Path("example/generated")], dry_run=True)
+            result = guard.recover(self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False,
+                                   [Path("example/generated")], force=True)
+        self.assertIn("Could not check for processes", preview)
+        self.assertIn("lsof unavailable", result)
+        self.assertTrue(directory.is_dir())
 
     @unittest.skipUnless(shutil.which("lsof"), "lsof unavailable")
-    def test_live_cleanup_reads_lsof_once_for_multiple_paths(self):
+    def test_live_cleanup_checks_processes_for_each_path(self):
         (self.project / ".gitignore").write_text("/one/\n/two/\n")
         paths = [self.project / "one", self.project / "two"]
         for path in paths:
@@ -684,7 +699,7 @@ class StorageGuardTest(unittest.TestCase):
                 [Path("example/one"), Path("example/two")],
                 force=True,
             )
-        snapshot.assert_called_once()
+        self.assertEqual(snapshot.call_count, 2)
         self.assertFalse(any(path.exists() for path in paths))
 
     def test_measured_size_is_reported_when_free_space_falls(self):
