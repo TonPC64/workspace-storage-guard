@@ -56,9 +56,21 @@ The tool reports up to 20 directories, ranked by disk usage, at most two levels 
 
 ## Reclaim storage
 
+### Preview cleanup (dry run)
+
+> Call `restore_storage` on `workspace-storage-guard` with `{"dry_run": true}` and report what would be cleaned and why any configured paths would be skipped.
+
+Dry-run mode inspects configured Cargo projects, `disposable_paths`, enabled caches, and container runtimes without deleting files. It estimates reclaimable workspace output and lists the exact skip reason for any ineligible target, even when free space currently meets `min_free_gib`.
+
+```sh
+"$guard_python" -I -m storage_guard guard --dry-run
+```
+
+### Run normal cleanup
+
 > Call `restore_storage` on `workspace-storage-guard` with `{"force": false}` and report what it did. Then call `storage_status` to show how much space is free.
 
-When free space is below `min_free_gib`, the guard tries the Cargo allowlist first and then `disposable_paths`. It stops when it reaches `target_free_gib` or runs out of candidates.
+When free space is below `min_free_gib`, the guard tries the Cargo allowlist first and then `disposable_paths`. It stops when it reaches `target_free_gib` or runs out of candidates, reporting each cleaned item and any skipped or failed candidates.
 
 ```sh
 "$guard_python" -I -m storage_guard guard
@@ -112,6 +124,8 @@ After workspace and cache cleanup, the guard prunes dangling images and, on Dock
 For Docker Desktop, OrbStack, and Kiri, a read-only warning depends on an explicit filesystem error from the runtime. If the guard detects a read-only store, it skips any remaining container cleanup. Free space on the host, restart the affected VM, then retry.
 
 ## Check why a directory was skipped
+
+Run `guard --dry-run` or call `restore_storage` with `{"dry_run": true}` to see the specific skip reason for each configured path:
 
 - Check that the directory is on an allowlist and on the workspace volume. Cleanup requires a Git-ignored directory with zero tracked files inside and a path free of symlinks.
 - For Cargo cleanup, check for a Cargo manifest and cache marker. Let running Cargo, `rustc`, and `rustdoc` processes finish. Cargo cleanup targets `target/debug` and preserves release, documentation, and cross-compiled outputs.

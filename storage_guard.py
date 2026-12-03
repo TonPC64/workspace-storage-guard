@@ -16,6 +16,8 @@ import time
 
 
 GIB = 1024 ** 3
+MIB = 1024 ** 2
+KIB = 1024
 RECOVERY_TIMEOUT = 240
 HOOK_CHECK_INTERVAL = 10
 CACHE_COMMANDS = {
@@ -213,9 +215,29 @@ def cargo_busy():
     return result.returncode == 0
 
 
-def disposable_worktree(directory, filesystem):
-    if not directory.is_dir() or directory.resolve() != directory or directory.stat().st_dev != filesystem:
-        return None
+def format_bytes(size):
+    if size >= GIB:
+        return f"{size / GIB:.1f} GiB"
+    if size >= MIB:
+        return f"{size / MIB:.1f} MiB"
+    if size >= KIB:
+        return f"{size / KIB:.0f} KiB"
+    return f"{size} B"
+
+
+def reclaimed_suffix(before, after):
+    return f" (+{format_bytes(after - before)})" if after > before else ""
+
+
+def inspect_worktree(directory, filesystem):
+    if not directory.is_dir():
+        if directory.is_symlink():
+            return None, "path contains a symlink"
+        return None, "not a directory" if directory.exists() else "does not exist"
+    if directory.resolve() != directory:
+        return None, "path contains a symlink"
+    if directory.stat().st_dev != filesystem:
+        return None, "on a different filesystem"
     git = ["git", "--no-optional-locks"]
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     ignored = subprocess.run(
@@ -223,17 +245,23 @@ def disposable_worktree(directory, filesystem):
         cwd=directory.parent, env=env, stderr=subprocess.DEVNULL, timeout=5,
     )
     if ignored.returncode != 0:
-        return None
+        reason = "not ignored by Git" if ignored.returncode == 1 else "outside a Git worktree"
+        return None, reason
     tracked = subprocess.check_output(
         [*git, "ls-files", "-z", "--", f":(icase,literal){directory.name}"],
         cwd=directory.parent, env=env, timeout=5,
     )
     if tracked:
-        return None
+        return None, "contains Git-tracked files"
     root = subprocess.check_output(
         [*git, "rev-parse", "--show-toplevel"], cwd=directory.parent, env=env, timeout=5,
     )
-    return Path(os.fsdecode(root.removesuffix(b"\n"))).resolve()
+    return Path(os.fsdecode(root.removesuffix(b"\n"))).resolve(), None
+
+
+def disposable_worktree(directory, filesystem):
+    root, _ = inspect_worktree(directory, filesystem)
+    return root
 
 
 def has_cache_tag(directory):
@@ -244,11 +272,24 @@ def has_cache_tag(directory):
         return file.readline(64).rstrip() == b"Signature: 8a477f597d28d172789f06886806bc55"
 
 
-def eligible(project, filesystem):
-    if disposable_worktree(project / "target/debug", filesystem) is None:
-        return False
+def inspect_cargo(project, filesystem):
     manifest = project / "Cargo.toml"
-    return manifest.is_file() and not manifest.is_symlink() and has_cache_tag(project / "target")
+    has_manifest = manifest.is_file() and not manifest.is_symlink()
+    root, reason = inspect_worktree(project / "target/debug", filesystem)
+    if root is None:
+        if reason == "does not exist" and not has_manifest:
+            return False, "missing Cargo.toml"
+        return False, f"target/debug {reason}"
+    if not has_manifest:
+        return False, "missing Cargo.toml"
+    if not has_cache_tag(project / "target"):
+        return False, "target is missing a valid CACHEDIR.TAG"
+    return True, None
+
+
+def eligible(project, filesystem):
+    ok, _ = inspect_cargo(project, filesystem)
+    return ok
 
 
 def scan(workspace):
@@ -262,10 +303,10 @@ def scan(workspace):
                      for blocks, path in sorted(sizes, reverse=True)[:20])
 
 
-def clean_generated(directory, filesystem, deadline):
-    root = disposable_worktree(directory, filesystem)
+def check_generated(directory, filesystem, deadline):
+    root, reason = inspect_worktree(directory, filesystem)
     if root is None:
-        return
+        return None, reason
     cwd_fields = subprocess.check_output(
         ["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-F0n"], timeout=5,
     ).split(b"\0")
@@ -279,10 +320,21 @@ def clean_generated(directory, filesystem, deadline):
         timeout=max(0, deadline - time.monotonic()),
     )
     if keep:
-        raise GuardError("Contains Git metadata or files modified in the past 24 hours.")
+        first = Path(os.fsdecode(keep.splitlines()[0])).name.casefold()
+        if first == ".git":
+            raise GuardError("Contains Git metadata.")
+        raise GuardError("Contains files modified in the past 24 hours.")
+    return find, None
+
+
+def clean_generated(directory, filesystem, deadline):
+    find, _ = check_generated(directory, filesystem, deadline)
+    if find is None:
+        return False
     # shortcut: an independent process can reopen this cache after the check, coordinate if needed.
     subprocess.run([*find, "-depth", "-delete"], check=True, capture_output=True, text=True,
                    timeout=max(0, deadline - time.monotonic()))
+    return True
 
 
 def run_local(command, deadline, *, limit=8, cwd="/", env=None):
@@ -293,44 +345,42 @@ def run_local(command, deadline, *, limit=8, cwd="/", env=None):
                                    errors="replace", stderr=subprocess.PIPE, timeout=min(remaining, limit))
 
 
-def clean_cache(name, filesystem, deadline):
-    if name in CACHE_COMMANDS:
-        tool, *args = CACHE_COMMANDS[name]
-        executable = shutil.which(tool)
-        if not executable:
-            return
-        if name == "xcode-unavailable-simulators":
-            if sys.platform != "darwin":
-                return
-            try:
-                run_local([executable, "--find", "simctl"], deadline)
-            except subprocess.CalledProcessError:
-                return
-        cwd = Path.home()
-        env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
-        if name == "uv":
-            cache = Path(run_local([executable, "cache", "dir"], deadline, cwd=cwd, env=env).rstrip("\r\n"))
-            if not cache.is_absolute():
-                raise GuardError("Could not resolve uv's cache directory.")
-            cache = cache.resolve()
-            if Path(sys.prefix).resolve().is_relative_to(cache):
-                raise GuardError("The uv cache contains the running guard. Use a guard installation outside that cache.")
-            if not has_cache_tag(cache):
-                if cache.is_dir() and any(cache.iterdir()):
-                    raise GuardError("The uv cache directory is missing a valid cache tag.")
-                return
-            args.extend(("--cache-dir", str(cache)))
-        run_local([executable, *args], deadline, limit=30, cwd=cwd, env=env)
-        return
+def directory_bytes(directory, deadline):
+    try:
+        output = run_local(["du", "-Pskx", "--", str(directory)], deadline, limit=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    blocks, separator, _ = output.partition("\t")
+    return int(blocks) * KIB if separator and blocks.strip().isdecimal() else None
 
+
+def resolve_uv_cache(executable, deadline, cwd, env):
+    cache = Path(run_local([executable, "cache", "dir"], deadline, cwd=cwd, env=env).rstrip("\r\n"))
+    if not cache.is_absolute():
+        raise GuardError("Could not resolve uv's cache directory.")
+    cache = cache.resolve()
+    if Path(sys.prefix).resolve().is_relative_to(cache):
+        raise GuardError("The uv cache contains the running guard. Use a guard installation outside that cache.")
+    if not has_cache_tag(cache):
+        if cache.is_dir() and any(cache.iterdir()):
+            raise GuardError("The uv cache directory is missing a valid cache tag.")
+        return None
+    return cache
+
+
+def inspect_derived_data(filesystem, deadline):
     if sys.platform != "darwin":
-        return
+        return None, "macOS only"
     directory = Path.home().resolve() / "Library/Developer/Xcode/DerivedData"
-    if directory.resolve() != directory or not directory.is_dir():
-        return
+    if directory.is_symlink() or (directory.exists() and directory.resolve() != directory):
+        return None, "DerivedData path contains a symlink"
+    if not directory.is_dir():
+        return None, "DerivedData does not exist"
     info = directory.stat()
-    if info.st_dev != filesystem or info.st_uid != os.getuid():
-        return
+    if info.st_dev != filesystem:
+        return None, "DerivedData is on a different filesystem"
+    if info.st_uid != os.getuid():
+        return None, "DerivedData is not owned by the current user"
     busy = subprocess.run(["pgrep", "-x", "Xcode|xcodebuild|XCBBuildService|swift-build|swift-frontend"],
                           stdout=subprocess.DEVNULL, timeout=min(5, max(0, deadline - time.monotonic())))
     if busy.returncode != 1:
@@ -340,8 +390,79 @@ def clean_cache(name, filesystem, deadline):
                       "-o", "-mmin", "-1440", ")", "-print", "-quit"], deadline, limit=30)
     if keep:
         raise GuardError("DerivedData contains Git metadata, foreign-owned files, or recent changes.")
+    return directory, None
+
+
+def clean_cache(name, filesystem, deadline):
+    if name in CACHE_COMMANDS:
+        tool, *args = CACHE_COMMANDS[name]
+        executable = shutil.which(tool)
+        if not executable:
+            return False
+        if name == "xcode-unavailable-simulators":
+            if sys.platform != "darwin":
+                return False
+            try:
+                run_local([executable, "--find", "simctl"], deadline)
+            except subprocess.CalledProcessError:
+                return False
+        cwd = Path.home()
+        env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
+        if name == "uv":
+            cache = resolve_uv_cache(executable, deadline, cwd, env)
+            if cache is None:
+                return False
+            args.extend(("--cache-dir", str(cache)))
+        run_local([executable, *args], deadline, limit=30, cwd=cwd, env=env)
+        return True
+
+    directory, _ = inspect_derived_data(filesystem, deadline)
+    if directory is None:
+        return False
     # shortcut: a build can start after the checks, coordinate builds if this becomes frequent.
-    run_local([*find, "-depth", "-mindepth", "1", "-delete"], deadline, limit=30)
+    run_local(["find", "-P", str(directory), "-xdev", "-depth", "-mindepth", "1", "-delete"], deadline, limit=30)
+    return True
+
+
+def preview_cache(name, filesystem, deadline):
+    if name in CACHE_COMMANDS:
+        tool, *args = CACHE_COMMANDS[name]
+        executable = shutil.which(tool)
+        if not executable:
+            return f"Skipped cache {name}: {tool} is unavailable."
+        if name == "xcode-unavailable-simulators":
+            if sys.platform != "darwin":
+                return "Skipped cache xcode-unavailable-simulators: macOS only."
+            try:
+                run_local([executable, "--find", "simctl"], deadline)
+            except subprocess.CalledProcessError:
+                return "Skipped cache xcode-unavailable-simulators: simctl is unavailable."
+            return "Would clean cache xcode-unavailable-simulators (xcrun simctl delete unavailable)."
+        if name == "uv":
+            cwd = Path.home()
+            env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
+            try:
+                cache = resolve_uv_cache(executable, deadline, cwd, env)
+            except (GuardError, OSError, subprocess.SubprocessError) as error:
+                details = getattr(error, "stderr", None) or str(error)
+                return f"Skipped cache uv: {details.strip()[-400:]}"
+            if cache is None:
+                return "Skipped cache uv: cache directory is empty or absent."
+            size = directory_bytes(cache, deadline)
+            detail = f" ({format_bytes(size)})" if size is not None else ""
+            return f"Would clean cache uv{detail}."
+        return f"Would clean cache {name} ({' '.join((tool, *args))})."
+
+    try:
+        directory, reason = inspect_derived_data(filesystem, deadline)
+    except (GuardError, OSError, subprocess.SubprocessError) as error:
+        details = getattr(error, "stderr", None) or str(error)
+        return f"Skipped cache xcode-derived-data: {details.strip()[-400:]}"
+    if directory is None:
+        return f"Skipped cache xcode-derived-data: {reason}."
+    size = directory_bytes(directory, deadline)
+    detail = f" ({format_bytes(size)})" if size is not None else ""
+    return f"Would clean cache xcode-derived-data{detail}."
 
 
 def local_docker(deadline):
@@ -583,9 +704,129 @@ def clean_containers(workspace, target, settings, deadline):
     return failures
 
 
+def preview_containers(settings, deadline):
+    engine = settings.get("runtime", "docker")
+    runtime = local_container_runtime(engine, deadline)
+    if not runtime:
+        return f"Skipped containers ({engine}): no active local runtime."
+    cli, vm, restart = runtime
+    label = restart or engine.capitalize()
+    try:
+        root = container_data_root(cli, engine, deadline)
+        if root and restart and not vm:
+            container_disk_usage(cli, deadline)
+    except ReadOnlyContainerStore:
+        return f"Skipped containers ({label}): {read_only_vm(restart)}"
+    mount = None
+    if vm:
+        mount = container_mount(vm, root, engine, deadline)
+        if mount and mount[1]:
+            return f"Skipped containers ({label}): {read_only_vm(restart)}"
+        if root and not mount:
+            return f"Skipped containers ({label}): could not verify container data mount."
+    if not root:
+        return f"Skipped containers ({label}): container data root unavailable."
+    steps = []
+    if settings.get("prune_stopped"):
+        steps.append("stopped containers >24h")
+    steps.append("dangling images")
+    if engine == "docker":
+        steps.append("build cache")
+    if mount and mount[2]:
+        steps.append("VM ext4 trim")
+    elif restart == "Kiri":
+        steps.append("Kiri storage reclaim")
+    return f"Would clean {label} container resources ({', '.join(steps)})."
+
+
+def preview_recovery(workspace, before, minimum, target, projects, cargo, generated, settings, filesystem,
+                     deadline, *, force=False):
+    if before < minimum:
+        state = "Normal cleanup would start."
+        relation = f"is below the {minimum // GIB} GiB minimum"
+    elif force:
+        state = "Forced cleanup would process all eligible workspace outputs."
+        relation = f"meets the {minimum // GIB} GiB minimum"
+    else:
+        state = "Normal cleanup would skip; pass force to clean eligible workspace outputs."
+        relation = f"meets the {minimum // GIB} GiB minimum"
+    header = f"Dry run (no files deleted): {before / GIB:.1f} GiB free {relation} (target {target // GIB} GiB). {state}"
+    items = []
+    reclaimable = 0
+
+    for relative in projects:
+        project = workspace / relative
+        if time.monotonic() >= deadline:
+            items.append("- Cleanup preview reached its time limit.")
+            break
+        try:
+            if not eligible(project, filesystem):
+                _, reason = inspect_cargo(project, filesystem)
+                items.append(f"- Skipped {relative}: {reason or 'ineligible'}.")
+                continue
+            executable = str(cargo) if cargo else shutil.which("cargo")
+            if executable is None or not os.access(executable, os.X_OK):
+                items.append("- Cargo is unavailable. Set its executable path in the guard config.")
+                break
+            if cargo_busy():
+                items.append("- A Cargo or Rust compiler process is running. Retry when it finishes.")
+                break
+            size = directory_bytes(project / "target/debug", deadline)
+            detail = f" ({format_bytes(size)})" if size is not None else ""
+            if size is not None:
+                reclaimable += size
+            items.append(f"- Would clean {relative}/target/debug{detail}.")
+        except (GuardError, OSError, subprocess.SubprocessError) as error:
+            details = getattr(error, "stderr", None) or str(error)
+            items.append(f"- Skipped {relative}: {details.strip()[-400:]}")
+
+    for relative in generated:
+        if time.monotonic() >= deadline:
+            items.append("- Cleanup preview reached its time limit.")
+            break
+        try:
+            find, reason = check_generated(workspace / relative, filesystem, deadline)
+            if find is None:
+                items.append(f"- Skipped {relative}: {reason}.")
+                continue
+            size = directory_bytes(workspace / relative, deadline)
+            detail = f" ({format_bytes(size)})" if size is not None else ""
+            if size is not None:
+                reclaimable += size
+            items.append(f"- Would clean {relative}{detail}.")
+        except (GuardError, OSError, subprocess.SubprocessError) as error:
+            details = getattr(error, "stderr", None) or str(error)
+            items.append(f"- Skipped {relative}: {details.strip()[-400:]}")
+
+    caches = list(dict.fromkeys(settings.get("cache_cleanup", [])))
+    if caches:
+        if before >= target:
+            items.append(f"- Skipped caches ({', '.join(caches)}): free space meets the {target // GIB} GiB target.")
+        else:
+            for name in caches:
+                if time.monotonic() >= deadline:
+                    items.append("- Cleanup preview reached its time limit.")
+                    break
+                items.append(f"- {preview_cache(name, filesystem, deadline)}")
+
+    containers = settings.get("containers", {})
+    if containers.get("enabled"):
+        engine = containers.get("runtime", "docker")
+        if before >= target:
+            items.append(f"- Skipped containers ({engine}): free space meets the {target // GIB} GiB target.")
+        elif time.monotonic() < deadline:
+            items.append(f"- {preview_containers(containers, deadline)}")
+
+    lines = [header]
+    if projects or generated:
+        lines.append(f"Estimated eligible workspace output: {format_bytes(reclaimable)}.")
+    lines.extend(items or ["- No cleanup targets are configured."])
+    return "\n".join(lines)
+
+
 def recover(path, workspace, minimum, target, projects, cargo, background, generated=(), *,
-            force=False, data=None):
-    if background and free_bytes(workspace) >= minimum:
+            force=False, dry_run=False, data=None):
+    if background and not dry_run and free_bytes(workspace) >= minimum:
         return ""
 
     deadline = time.monotonic() + RECOVERY_TIMEOUT
@@ -604,35 +845,44 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
                 time.sleep(0.25)
 
         before = free_bytes(workspace)
+        filesystem = workspace.stat().st_dev
+        settings = data or {}
+        if dry_run:
+            return preview_recovery(workspace, before, minimum, target, projects, cargo, generated, settings,
+                                    filesystem, deadline, force=force)
         if not force and before >= minimum:
             return ""
-        failures = []
-        filesystem = workspace.stat().st_dev
+        actions = []
+        notes = []
         for relative in projects:
             project = workspace / relative
             if not force and free_bytes(workspace) >= target:
                 break
             if time.monotonic() >= deadline:
-                failures.append("Cleanup reached its time limit. Retry to continue.")
+                notes.append("Cleanup reached its time limit. Retry to continue.")
                 break
             try:
                 if not eligible(project, filesystem):
+                    _, reason = inspect_cargo(project, filesystem)
+                    if reason and reason != "target/debug does not exist":
+                        notes.append(f"Skipped {relative}: {reason}.")
                     continue
                 executable = str(cargo) if cargo else shutil.which("cargo")
                 if executable is None or not os.access(executable, os.X_OK):
-                    failures.append("Cargo is unavailable. Set its executable path in the guard config.")
+                    notes.append("Cargo is unavailable. Set its executable path in the guard config.")
                     break
                 cargo_env = dict(os.environ, PATH=os.pathsep.join([
                     str(Path(executable).parent), *os.get_exec_path()
                 ]))
                 # shortcut: external builds can start after pgrep, coordinate builds if this becomes frequent.
                 if cargo_busy():
-                    failures.append("A Cargo or Rust compiler process is running. Retry when it finishes.")
+                    notes.append("A Cargo or Rust compiler process is running. Retry when it finishes.")
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    failures.append("Cleanup reached its time limit. Retry to continue.")
+                    notes.append("Cleanup reached its time limit. Retry to continue.")
                     break
+                step_before = free_bytes(workspace)
                 subprocess.run(
                     [executable, "clean", "--frozen", "--profile", "dev",
                      "--target-dir", str(project / "target"), "--config",
@@ -640,47 +890,65 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
                     cwd=project, env=cargo_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     check=True, text=True, timeout=remaining,
                 )
+                actions.append(f"Cleaned {relative}/target/debug{reclaimed_suffix(step_before, free_bytes(workspace))}.")
             except subprocess.CalledProcessError as error:
                 details = (error.stderr or str(error)).strip()[-400:]
-                failures.append(f"{relative}: {details}")
+                notes.append(f"{relative}: {details}")
             except (OSError, subprocess.SubprocessError) as error:
-                failures.append(f"{relative}: {error}")
+                notes.append(f"{relative}: {error}")
 
         for relative in generated:
             if not force and free_bytes(workspace) >= target:
                 break
             if time.monotonic() >= deadline:
-                failures.append("Cleanup reached its time limit. Retry to continue.")
+                notes.append("Cleanup reached its time limit. Retry to continue.")
                 break
             try:
-                clean_generated(workspace / relative, filesystem, deadline)
+                step_before = free_bytes(workspace)
+                if clean_generated(workspace / relative, filesystem, deadline):
+                    actions.append(f"Cleaned {relative}{reclaimed_suffix(step_before, free_bytes(workspace))}.")
+                else:
+                    _, reason = inspect_worktree(workspace / relative, filesystem)
+                    if reason and reason != "does not exist":
+                        notes.append(f"Skipped {relative}: {reason}.")
             except subprocess.CalledProcessError as error:
                 details = (error.stderr or str(error)).strip()[-400:]
-                failures.append(f"{relative}: {details}")
-            except (GuardError, OSError, subprocess.SubprocessError) as error:
-                failures.append(f"{relative}: {error}")
+                notes.append(f"{relative}: {details}")
+            except GuardError as error:
+                notes.append(f"Skipped {relative}: {error}")
+            except (OSError, subprocess.SubprocessError) as error:
+                notes.append(f"{relative}: {error}")
 
-        settings = data or {}
         for name in dict.fromkeys(settings.get("cache_cleanup", [])):
             if free_bytes(workspace) >= target or time.monotonic() >= deadline:
                 break
             try:
-                clean_cache(name, filesystem, deadline)
+                step_before = free_bytes(workspace)
+                if clean_cache(name, filesystem, deadline) is not False:
+                    actions.append(f"Cleaned cache {name}{reclaimed_suffix(step_before, free_bytes(workspace))}.")
             except (GuardError, OSError, subprocess.SubprocessError) as error:
                 details = getattr(error, "stderr", None) or str(error)
-                failures.append(f"{name}: {details.strip()[-400:]}")
+                notes.append(f"{name}: {details.strip()[-400:]}")
         containers = settings.get("containers", {})
         if containers.get("enabled") and free_bytes(workspace) < target and time.monotonic() < deadline:
-            failures.extend(clean_containers(workspace, target, containers, deadline))
+            step_before = free_bytes(workspace)
+            container_failures = clean_containers(workspace, target, containers, deadline)
+            step_after = free_bytes(workspace)
+            if step_after > step_before:
+                actions.append(f"Cleaned container resources (+{format_bytes(step_after - step_before)}).")
+            notes.extend(container_failures)
 
         after = free_bytes(workspace)
         if after < minimum:
-            details = " ".join(failures) or "Run storage_guard.py scan to review workspace usage."
+            details = " ".join([*actions, *notes]) or "Run storage_guard.py scan to review workspace usage."
             raise GuardError(
                 f"{after / GIB:.1f} GiB free, below the {minimum // GIB} GiB minimum. {details}"
             )
         summary = f"Free space was {before / GIB:.1f} GiB before cleanup and {after / GIB:.1f} GiB afterward."
-        return " ".join([summary, *failures])
+        details = [f"- {entry}" for entry in (*actions, *notes)]
+        if not details:
+            details = ["- No configured outputs needed cleanup."]
+        return "\n".join([summary, *details])
 
 
 def reply(mode, client, error, message):
@@ -770,6 +1038,8 @@ def main():
         commands.add_parser(mode)
     manual = commands.add_parser("guard")
     manual.add_argument("--force", action="store_true", help="clean all eligible paths regardless of free space")
+    manual.add_argument("--dry-run", action="store_true",
+                        help="preview eligible cleanup actions and skip reasons without deleting files")
     hook = commands.add_parser("hook")
     hook.add_argument("client", choices=("claude", "codex", "copilot", "hermes"))
     hook.add_argument("--event", choices=("tool", "session-start", "post-tool", "model"), default="tool")
@@ -805,7 +1075,8 @@ def main():
             background = args.mode == "background"
             try:
                 message = recover(path, workspace, minimum, target, projects, cargo, background, generated,
-                                  force=getattr(args, "force", False), data=data)
+                                  force=getattr(args, "force", False),
+                                  dry_run=getattr(args, "dry_run", False), data=data)
             finally:
                 if background:
                     try:

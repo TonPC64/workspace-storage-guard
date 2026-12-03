@@ -22,15 +22,18 @@ TOOL_DESCRIPTIONS = {
     "storage_status": "Report workspace free space and thresholds, plus memory and container usage when enabled.",
     "scan_storage": "Report the largest workspace directories, including their local paths.",
     "restore_storage": "Clean allowlisted workspace output, then any enabled developer caches and container "
-                       "resources while space is low. Set force to true only when the user explicitly requests "
+                       "resources while space is low. Set dry_run to true to preview eligible actions and skip "
+                       "reasons without deleting files. Set force to true only when the user explicitly requests "
                        "workspace cleanup regardless of free space.",
 }
 
 
-def run_guard(config, mode, force):
+def run_guard(config, mode, force, dry_run=False):
     command = [sys.executable, str(GUARD), "--config", str(config), mode]
     if force:
         command.append("--force")
+    if dry_run:
+        command.append("--dry-run")
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace", start_new_session=True) as process:
         try:
@@ -53,7 +56,10 @@ async def serve(config):
                 name=name, description=TOOL_DESCRIPTIONS[name],
                 input_schema={
                     "type": "object", "additionalProperties": False,
-                    "properties": {"force": {"type": "boolean", "default": False}} if mode == "guard" else {},
+                    "properties": {
+                        "force": {"type": "boolean", "default": False},
+                        "dry_run": {"type": "boolean", "default": False},
+                    } if mode == "guard" else {},
                 },
                 annotations=ToolAnnotations(read_only_hint=mode != "guard", destructive_hint=mode == "guard",
                                             open_world_hint=False),
@@ -63,13 +69,21 @@ async def serve(config):
     async def call_tool(_context, params):
         args = params.arguments or {}
         force = args.get("force", False)
+        dry_run = args.get("dry_run", False)
         if params.name not in MCP_TOOLS:
             message, error = "Unknown storage tool.", True
-        elif args and (params.name != "restore_storage" or set(args) != {"force"} or type(force) is not bool):
-            message, error = "Only restore_storage accepts an argument, the boolean force.", True
+        elif args and (
+            params.name != "restore_storage"
+            or not set(args) <= {"force", "dry_run"}
+            or type(force) is not bool
+            or type(dry_run) is not bool
+        ):
+            message, error = "Only restore_storage accepts boolean arguments: force and dry_run.", True
         else:
             try:
-                message, error = await asyncio.to_thread(run_guard, config, MCP_TOOLS[params.name], force)
+                message, error = await asyncio.to_thread(
+                    run_guard, config, MCP_TOOLS[params.name], force, dry_run
+                )
             except subprocess.TimeoutExpired:
                 message, error = "Storage operation timed out. Check free space before retrying.", True
             except OSError as exc:

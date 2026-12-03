@@ -50,9 +50,16 @@ class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
                 scan = await session.call_tool("scan_storage")
                 self.assertFalse(scan.is_error)
                 self.assertIn(str(cache), scan.content[0].text)
-                for args in ({"force": "true"}, {"force": True, "path": "/"}):
+                for args in ({"force": "true"}, {"dry_run": "true"}, {"force": True, "path": "/"}):
                     self.assertTrue((await session.call_tool("restore_storage", args)).is_error)
                     self.assertTrue(cache.exists())
+                self.assertTrue((await session.call_tool("storage_status", {"dry_run": True})).is_error)
+
+                preview = await session.call_tool("restore_storage", {"dry_run": True})
+                self.assertFalse(preview.is_error, preview.content[0].text)
+                self.assertIn("Dry run (no files deleted)", preview.content[0].text)
+                self.assertIn("Would clean .cache", preview.content[0].text)
+                self.assertTrue(cache.exists())
 
                 skipped = await session.call_tool("restore_storage")
                 self.assertFalse(skipped.is_error)
@@ -60,6 +67,7 @@ class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(cache.exists())
                 restored = await session.call_tool("restore_storage", {"force": True})
                 self.assertFalse(restored.is_error)
+                self.assertIn("Cleaned .cache", restored.content[0].text)
                 self.assertFalse(cache.exists(), restored.content[0].text)
 
                 config.unlink()

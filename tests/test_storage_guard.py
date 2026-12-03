@@ -558,6 +558,105 @@ class StorageGuardTest(unittest.TestCase):
         ])
         self.assertEqual(result, [])
 
+    @unittest.skipUnless(shutil.which("lsof") and shutil.which("cargo"), "lsof and Cargo required")
+    def test_dry_run_previews_eligible_and_skipped_targets_without_deleting(self):
+        (self.project / ".gitignore").write_text("/target/\n/stale/\n/recent/\n")
+        stale = self.project / "stale"
+        recent = self.project / "recent"
+        unignored = self.project / "unignored"
+        for directory in (stale, recent, unignored):
+            directory.mkdir()
+            (directory / "data.bin").write_bytes(b"x" * 4096)
+        old = time.time() - 2 * 86400
+        for path in (stale, stale / "data.bin"):
+            os.utime(path, (old, old))
+        (self.debug / "artifact.bin").write_bytes(b"y" * 8192)
+        broken_cargo = self.root / "not-cargo"
+        broken_cargo.mkdir()
+
+        self.config.write_text(json.dumps({
+            "workspace": str(self.root), "min_free_gib": 40, "target_free_gib": 60,
+            "cargo_projects": ["example", "not-cargo"],
+            "disposable_paths": [
+                "example/stale", "example/recent", "example/unignored", "example/missing",
+            ],
+            "cache_cleanup": ["npm"],
+            "containers": {"enabled": True, "runtime": "docker", "prune_stopped": True},
+        }))
+        runtime = (["docker"], ["colima", "--profile", "dev", "ssh", "--"], "Colima")
+        original_which = shutil.which
+        args = ["storage_guard.py", "--config", str(self.config), "guard", "--dry-run"]
+        with patch.object(guard, "free_bytes", return_value=30 * guard.GIB), \
+                patch.object(guard, "cargo_busy", return_value=False), \
+                patch.object(guard.shutil, "which", side_effect=lambda name: (
+                    None if name == "npm" else original_which(name)
+                )), \
+                patch.object(guard, "local_docker", return_value=runtime), \
+                patch.object(guard, "container_data_root", return_value="/var/lib/docker"), \
+                patch.object(guard, "vm_mount", return_value=("/mnt/data", False, True)), \
+                patch.object(sys, "argv", args), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(guard.main(), 0)
+        preview = out.getvalue()
+        self.assertIn("Dry run (no files deleted): 30.0 GiB free is below the 40 GiB minimum", preview)
+        self.assertIn("Estimated eligible workspace output:", preview)
+        self.assertIn("Would clean example/target/debug (", preview)
+        self.assertIn("Skipped not-cargo: missing Cargo.toml.", preview)
+        self.assertIn("Would clean example/stale (", preview)
+        self.assertIn("Skipped example/recent: Contains files modified in the past 24 hours.", preview)
+        self.assertIn("Skipped example/unignored: not ignored by Git.", preview)
+        self.assertIn("Skipped example/missing: does not exist.", preview)
+        self.assertIn("Skipped cache npm: npm is unavailable.", preview)
+        self.assertIn(
+            "Would clean Colima container resources "
+            "(stopped containers >24h, dangling images, build cache, VM ext4 trim).",
+            preview,
+        )
+        self.assertTrue(self.debug.exists())
+        self.assertTrue(stale.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(unignored.exists())
+
+    @unittest.skipUnless(shutil.which("lsof"), "lsof unavailable")
+    def test_dry_run_above_target_notes_threshold_gates(self):
+        (self.project / ".gitignore").write_text("/target/\n/stale/\n")
+        stale = self.project / "stale"
+        stale.mkdir()
+        old = time.time() - 2 * 86400
+        os.utime(stale, (old, old))
+        settings = {"cache_cleanup": ["npm"], "containers": {"enabled": True, "runtime": "docker"}}
+        with patch.object(guard, "free_bytes", return_value=65 * guard.GIB):
+            preview = guard.recover(
+                self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False,
+                [Path("example/stale")], dry_run=True, data=settings,
+            )
+        self.assertIn("Normal cleanup would skip; pass force to clean eligible workspace outputs.", preview)
+        self.assertIn("Would clean example/stale", preview)
+        self.assertIn("Skipped caches (npm): free space meets the 60 GiB target.", preview)
+        self.assertIn("Skipped containers (docker): free space meets the 60 GiB target.", preview)
+        self.assertTrue(stale.exists())
+
+    @unittest.skipUnless(shutil.which("lsof"), "lsof unavailable")
+    def test_live_cleanup_reports_cleaned_items_and_skip_reasons(self):
+        (self.project / ".gitignore").write_text("/target/\n/stale/\n")
+        stale = self.project / "stale"
+        unignored = self.project / "unignored"
+        stale.mkdir()
+        unignored.mkdir()
+        old = time.time() - 2 * 86400
+        os.utime(stale, (old, old))
+        with patch.object(guard, "free_bytes", side_effect=lambda _: (
+                35 if stale.exists() else 45) * guard.GIB):
+            result = guard.recover(
+                self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False,
+                [Path("example/stale"), Path("example/unignored"), Path("example/absent")],
+            )
+        self.assertIn("Cleaned example/stale (+10.0 GiB).", result)
+        self.assertIn("Skipped example/unignored: not ignored by Git.", result)
+        self.assertNotIn("example/absent", result)
+        self.assertFalse(stale.exists())
+        self.assertTrue(unignored.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

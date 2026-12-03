@@ -33,7 +33,7 @@ For example, register it in Codex using the package from PyPI.
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
-	--default-index https://pypi.org/simple workspace-storage-guard@0.4.1
+	--default-index https://pypi.org/simple workspace-storage-guard@0.5.0
 ```
 
 Start a fresh agent session and ask it to call `storage_status`.
@@ -44,7 +44,7 @@ For terminal commands, hooks, or the macOS LaunchAgent, install a persistent cop
 
 - `storage_status` reports free space and cleanup thresholds, with optional memory and container usage.
 - `scan_storage` ranks the largest directories in your workspace.
-- `restore_storage` starts configured cleanup when free space drops below your minimum. Pass `{"force": true}` to clean every eligible workspace output regardless of free space.
+- `restore_storage` starts configured cleanup when free space drops below your minimum and lists what it cleaned or skipped. Pass `{"dry_run": true}` to preview eligible targets and skip reasons without deleting files, or `{"force": true}` to clean every eligible workspace output regardless of free space.
 
 Your workspace path and allowlists live in a per-user local config. Scan results include local paths and may be shared with your agent’s model provider. [Usage guide](docs/usage.md)
 
