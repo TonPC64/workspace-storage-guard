@@ -2,6 +2,7 @@
 """Scan workspace storage and reclaim allowlisted generated output when disk space is low."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
 import json
@@ -303,20 +304,28 @@ def scan(workspace):
                      for blocks, path in sorted(sizes, reverse=True)[:20])
 
 
-def check_generated(directory, filesystem, deadline):
+def lsof_cwd_snapshot(deadline):
+    return subprocess.check_output(
+        ["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-F0n"],
+        timeout=max(0, deadline - time.monotonic()),
+    )
+
+
+def check_generated(directory, filesystem, deadline, cwd_snapshot=None):
     root, reason = inspect_worktree(directory, filesystem)
     if root is None:
         return None, reason
-    cwd_fields = subprocess.check_output(
-        ["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-F0n"], timeout=5,
-    ).split(b"\0")
+    if cwd_snapshot is None:
+        cwd_snapshot = lsof_cwd_snapshot(deadline)
+    cwd_fields = cwd_snapshot.split(b"\0")
     for field in cwd_fields:
         field = field.lstrip(b"\n")
         if field.startswith(b"n/") and Path(os.fsdecode(field[1:])).is_relative_to(root):
             raise GuardError("A process is working in this Git checkout.")
     find = ["find", "-P", str(directory), "-xdev"]
     keep = subprocess.check_output(
-        [*find, "(", "-iname", ".git", "-o", "-mmin", "-1440", ")", "-print", "-quit"],
+        [*find, "(", "-iname", ".git", "-o", "(", "!", "-type", "d", "-mmin", "-1440", ")", ")",
+         "-print", "-quit"],
         timeout=max(0, deadline - time.monotonic()),
     )
     if keep:
@@ -327,8 +336,8 @@ def check_generated(directory, filesystem, deadline):
     return find, None
 
 
-def clean_generated(directory, filesystem, deadline):
-    find, _ = check_generated(directory, filesystem, deadline)
+def clean_generated(directory, filesystem, deadline, cwd_snapshot=None):
+    find, _ = check_generated(directory, filesystem, deadline, cwd_snapshot)
     if find is None:
         return False
     # shortcut: an independent process can reopen this cache after the check, coordinate if needed.
@@ -352,6 +361,12 @@ def directory_bytes(directory, deadline):
         return None
     blocks, separator, _ = output.partition("\t")
     return int(blocks) * KIB if separator and blocks.strip().isdecimal() else None
+
+
+def measured_suffix(measured, before, after):
+    if measured:
+        return f" (+{format_bytes(measured)})"
+    return reclaimed_suffix(before, after)
 
 
 def resolve_uv_cache(executable, deadline, cwd, env):
@@ -780,23 +795,37 @@ def preview_recovery(workspace, before, minimum, target, projects, cargo, genera
             details = getattr(error, "stderr", None) or str(error)
             items.append(f"- Skipped {relative}: {details.strip()[-400:]}")
 
-    for relative in generated:
+    try:
+        cwd_snapshot = lsof_cwd_snapshot(deadline)
+    except (OSError, subprocess.SubprocessError):
+        cwd_snapshot = b""
+    def preview_generated(relative):
         if time.monotonic() >= deadline:
-            items.append("- Cleanup preview reached its time limit.")
-            break
+            return relative, None, "Cleanup preview reached its time limit."
         try:
-            find, reason = check_generated(workspace / relative, filesystem, deadline)
+            find, reason = check_generated(workspace / relative, filesystem, deadline, cwd_snapshot)
             if find is None:
-                items.append(f"- Skipped {relative}: {reason}.")
-                continue
+                return relative, None, f"Skipped {relative}: {reason}."
             size = directory_bytes(workspace / relative, deadline)
+            return relative, size, None
+        except (GuardError, OSError, subprocess.SubprocessError) as error:
+            details = getattr(error, "stderr", None) or str(error)
+            return relative, None, f"Skipped {relative}: {details.strip()[-400:]}"
+
+    if generated:
+        with ThreadPoolExecutor(max_workers=min(6, len(generated))) as executor:
+            preview_results = list(executor.map(preview_generated, generated))
+        for relative, size, result in preview_results:
+            if time.monotonic() >= deadline and result is None:
+                items.append("- Cleanup preview reached its time limit.")
+                break
+            if result is not None:
+                items.append(f"- {result}")
+                continue
             detail = f" ({format_bytes(size)})" if size is not None else ""
             if size is not None:
                 reclaimable += size
             items.append(f"- Would clean {relative}{detail}.")
-        except (GuardError, OSError, subprocess.SubprocessError) as error:
-            details = getattr(error, "stderr", None) or str(error)
-            items.append(f"- Skipped {relative}: {details.strip()[-400:]}")
 
     caches = list(dict.fromkeys(settings.get("cache_cleanup", [])))
     if caches:
@@ -854,6 +883,10 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
             return ""
         actions = []
         notes = []
+        try:
+            cwd_snapshot = lsof_cwd_snapshot(deadline)
+        except (OSError, subprocess.SubprocessError):
+            cwd_snapshot = b""
         for relative in projects:
             project = workspace / relative
             if not force and free_bytes(workspace) >= target:
@@ -905,8 +938,11 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
                 break
             try:
                 step_before = free_bytes(workspace)
-                if clean_generated(workspace / relative, filesystem, deadline):
-                    actions.append(f"Cleaned {relative}{reclaimed_suffix(step_before, free_bytes(workspace))}.")
+                directory = workspace / relative
+                measured = directory_bytes(directory, deadline)
+                if clean_generated(directory, filesystem, deadline, cwd_snapshot):
+                    step_after = free_bytes(workspace)
+                    actions.append(f"Cleaned {relative}{measured_suffix(measured, step_before, step_after)}.")
                 else:
                     _, reason = inspect_worktree(workspace / relative, filesystem)
                     if reason and reason != "does not exist":

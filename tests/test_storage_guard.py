@@ -657,6 +657,54 @@ class StorageGuardTest(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(unignored.exists())
 
+    def test_partial_delete_is_retryable_when_directory_mtime_is_fresh(self):
+        directory = self.project / "node_modules"
+        directory.mkdir()
+        (directory / "old").touch()
+        old = time.time() - 2 * 86400
+        os.utime(directory / "old", (old, old))
+        os.utime(directory, (time.time(), time.time()))
+        (self.project / ".gitignore").write_text("/node_modules/\n")
+        deadline = time.monotonic() + 30
+        find, reason = guard.check_generated(directory, self.root.stat().st_dev, deadline, b"")
+        self.assertIsNotNone(find)
+        self.assertIsNone(reason)
+
+    @unittest.skipUnless(shutil.which("lsof"), "lsof unavailable")
+    def test_live_cleanup_reads_lsof_once_for_multiple_paths(self):
+        (self.project / ".gitignore").write_text("/one/\n/two/\n")
+        paths = [self.project / "one", self.project / "two"]
+        for path in paths:
+            path.mkdir()
+            os.utime(path, (time.time() - 2 * 86400, time.time() - 2 * 86400))
+        with patch.object(guard, "lsof_cwd_snapshot", return_value=b"") as snapshot, \
+                patch.object(guard, "free_bytes", return_value=65 * guard.GIB):
+            guard.recover(
+                self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False,
+                [Path("example/one"), Path("example/two")],
+                force=True,
+            )
+        snapshot.assert_called_once()
+        self.assertFalse(any(path.exists() for path in paths))
+
+    def test_measured_size_is_reported_when_free_space_falls(self):
+        directory = self.project / "generated"
+        directory.mkdir()
+        (directory / "data").write_bytes(b"x" * 4096)
+        (self.project / ".gitignore").write_text("/generated/\n")
+        old = time.time() - 2 * 86400
+        os.utime(directory / "data", (old, old))
+        os.utime(directory, (old, old))
+        with patch.object(guard, "directory_bytes", return_value=8 * guard.MIB), \
+                patch.object(guard, "free_bytes", side_effect=lambda _: (
+                    50 if directory.exists() else 49) * guard.GIB):
+            result = guard.recover(
+                self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False,
+                [Path("example/generated")],
+                force=True,
+            )
+        self.assertIn("Cleaned example/generated (+8.0 MiB).", result)
+
 
 if __name__ == "__main__":
     unittest.main()
