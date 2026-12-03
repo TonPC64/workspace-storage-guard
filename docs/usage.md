@@ -44,10 +44,11 @@ storage-guard status
 
 > Call `scan_storage` on `workspace-storage-guard` and list the largest directories in my workspace.
 
-The tool reports up to 20 directories, ranked by disk usage, at most two levels below the workspace root. Totals include descendants. The output includes local paths, which your client may include in its history or send to its model provider. Use the terminal command to view those paths locally.
+The tool reports up to 20 directories, ranked by disk usage, at most two levels below the workspace root by default. Set `depth` on `scan_storage` or `--depth` on the CLI to change the reported depth; 0 reports only the workspace itself. Totals include descendants even beyond the selected depth. The output includes local paths, which your client may include in its history or send to its model provider. Use the terminal command to view those paths locally.
 
 ```sh
 storage-guard scan
+storage-guard scan --depth 3
 ```
 
 ## Reclaim storage

@@ -42,6 +42,24 @@ class StorageGuardTest(unittest.TestCase):
         return guard.recover(self.config, self.root, 40 * guard.GIB, 60 * guard.GIB,
                              [Path("example")], cargo, False)
 
+    def test_scan_cli_respects_depth_and_rejects_invalid_values(self):
+        nested = self.project / "scan-parent" / "scan-child"
+        nested.mkdir(parents=True)
+        self.config.write_text(json.dumps({
+            "workspace": str(self.root), "min_free_gib": 1, "target_free_gib": 1,
+        }))
+        command = [sys.executable, str(Path(guard.__file__).resolve()), "--config", str(self.config), "scan"]
+        default = subprocess.run(command, capture_output=True, text=True, check=True)
+        deeper = subprocess.run([*command, "--depth", "3"], capture_output=True, text=True, check=True)
+        root_only = subprocess.run([*command, "--depth", "0"], capture_output=True, text=True, check=True)
+        invalid = subprocess.run([*command, "--depth", "-1"], capture_output=True, text=True)
+        self.assertIn(str(nested.parent), default.stdout)
+        self.assertNotIn(str(nested), default.stdout)
+        self.assertIn(str(nested), deeper.stdout)
+        self.assertNotIn(str(nested.parent), root_only.stdout)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("non-negative integer", invalid.stderr)
+
     def test_healthy_disk_skips_cleanup(self):
         with patch.object(guard, "free_bytes", return_value=60 * guard.GIB):
             self.assertEqual(self.recover(Path("/missing/cargo")), "")

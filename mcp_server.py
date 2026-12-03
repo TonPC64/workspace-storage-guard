@@ -20,7 +20,8 @@ from storage_guard import DEFAULT_CONFIG, MCP_SERVER, MCP_TOOLS
 GUARD = Path(__file__).resolve().with_name("storage_guard.py")
 TOOL_DESCRIPTIONS = {
     "storage_status": "Report workspace free space and thresholds, plus memory and container usage when enabled.",
-    "scan_storage": "Report the largest workspace directories, including their local paths.",
+    "scan_storage": "Report the largest workspace directories, including local paths. "
+                    "Set depth to the maximum directory level to report (default 2).",
     "restore_storage": "Clean allowlisted workspace output, then any enabled developer caches and container "
                        "resources while space is low. Set dry_run to true to preview eligible actions and skip "
                        "reasons without deleting files. Set force to true only when the user explicitly requests "
@@ -28,12 +29,14 @@ TOOL_DESCRIPTIONS = {
 }
 
 
-def run_guard(config, mode, force, dry_run=False):
+def run_guard(config, mode, force, dry_run=False, depth=None):
     command = [sys.executable, str(GUARD), "--config", str(config), mode]
     if force:
         command.append("--force")
     if dry_run:
         command.append("--dry-run")
+    if depth is not None:
+        command.extend(("--depth", str(depth)))
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace", start_new_session=True) as process:
         try:
@@ -59,7 +62,9 @@ async def serve(config):
                     "properties": {
                         "force": {"type": "boolean", "default": False},
                         "dry_run": {"type": "boolean", "default": False},
-                    } if mode == "guard" else {},
+                    } if mode == "guard" else {
+                        "depth": {"type": "integer", "minimum": 0, "default": 2},
+                    } if mode == "scan" else {},
                 },
                 annotations=ToolAnnotations(read_only_hint=mode != "guard", destructive_hint=mode == "guard",
                                             open_world_hint=False),
@@ -70,19 +75,23 @@ async def serve(config):
         args = params.arguments or {}
         force = args.get("force", False)
         dry_run = args.get("dry_run", False)
+        depth = args.get("depth")
         if params.name not in MCP_TOOLS:
             message, error = "Unknown storage tool.", True
-        elif args and (
-            params.name != "restore_storage"
-            or not set(args) <= {"force", "dry_run"}
-            or type(force) is not bool
-            or type(dry_run) is not bool
+        elif params.name == "restore_storage" and (
+            not set(args) <= {"force", "dry_run"} or type(force) is not bool or type(dry_run) is not bool
         ):
-            message, error = "Only restore_storage accepts boolean arguments: force and dry_run.", True
+            message, error = "restore_storage accepts only boolean force and dry_run arguments.", True
+        elif params.name == "scan_storage" and (
+            not set(args) <= {"depth"} or ("depth" in args and (type(depth) is not int or depth < 0))
+        ):
+            message, error = "scan_storage accepts only a non-negative integer depth.", True
+        elif params.name == "storage_status" and args:
+            message, error = "storage_status does not accept arguments.", True
         else:
             try:
                 message, error = await asyncio.to_thread(
-                    run_guard, config, MCP_TOOLS[params.name], force, dry_run
+                    run_guard, config, MCP_TOOLS[params.name], force, dry_run, depth
                 )
             except subprocess.TimeoutExpired:
                 message, error = "Storage operation timed out. Check free space before retrying.", True

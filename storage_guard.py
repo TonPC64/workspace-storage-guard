@@ -293,8 +293,8 @@ def eligible(project, filesystem):
     return ok
 
 
-def scan(workspace):
-    output = subprocess.check_output(["du", "-kx", "-d", "2", str(workspace)], text=True)
+def scan(workspace, depth=2):
+    output = subprocess.check_output(["du", "-kx", "-d", str(depth), str(workspace)], text=True)
     sizes = []
     for line in output.splitlines():
         blocks, separator, path = line.partition("\t")
@@ -1066,12 +1066,25 @@ def storage_tool_call(client):
     return tool in MCP_TOOLS and server in (f"mcp__{MCP_SERVER}", f"mcp__{MCP_SERVER.replace('-', '_')}")
 
 
+def scan_depth(value):
+    try:
+        depth = int(value)
+        if depth >= 0:
+            return depth
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("depth must be a non-negative integer")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("status", "scan", "background"):
+    for mode in ("status", "background"):
         commands.add_parser(mode)
+    scan_command = commands.add_parser("scan")
+    scan_command.add_argument("--depth", type=scan_depth, default=2,
+                              help="maximum directory depth to report (default: 2)")
     manual = commands.add_parser("guard")
     manual.add_argument("--force", action="store_true", help="clean all eligible paths regardless of free space")
     manual.add_argument("--dry-run", action="store_true",
@@ -1102,7 +1115,10 @@ def main():
                 containers,
             )))
         elif args.mode == "scan":
-            message = f"{free_bytes(workspace) / GIB:.1f} GiB free on the workspace volume.\n{scan(workspace)}"
+            message = (
+                f"{free_bytes(workspace) / GIB:.1f} GiB free on the workspace volume.\n"
+                f"{scan(workspace, args.depth)}"
+            )
         elif args.mode == "hook" and (args.event != "tool" or data.get("hook_mode") != "enforce"):
             advisory_hook(path, workspace, minimum, target, data, args.event, client)
             return 0

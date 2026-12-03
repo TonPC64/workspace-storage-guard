@@ -26,6 +26,8 @@ class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
             (workspace / ".gitignore").write_text("/.cache/\n")
             cache = workspace / ".cache"
             cache.mkdir()
+            nested = workspace / "scan-parent" / "scan-child"
+            nested.mkdir(parents=True)
             old = time.time() - 2 * 86400
             os.utime(cache, (old, old))
             config = workspace / "config.json"
@@ -50,6 +52,13 @@ class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
                 scan = await session.call_tool("scan_storage")
                 self.assertFalse(scan.is_error)
                 self.assertIn(str(cache), scan.content[0].text)
+                self.assertIn(str(nested), scan.content[0].text)
+                shallow = await session.call_tool("scan_storage", {"depth": 1})
+                self.assertFalse(shallow.is_error)
+                self.assertIn(str(nested.parent), shallow.content[0].text)
+                self.assertNotIn(str(nested), shallow.content[0].text)
+                for depth in (-1, True, "2", None):
+                    self.assertTrue((await session.call_tool("scan_storage", {"depth": depth})).is_error)
                 for args in ({"force": "true"}, {"dry_run": "true"}, {"force": True, "path": "/"}):
                     self.assertTrue((await session.call_tool("restore_storage", args)).is_error)
                     self.assertTrue(cache.exists())
