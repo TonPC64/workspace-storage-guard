@@ -54,7 +54,7 @@ Run the registration command for each client you use. In Hermes, enable all thre
 ```sh
 uvx_bin="$(command -v uvx)"
 guard_index='https://pypi.org/simple'
-guard_package='workspace-storage-guard@0.5.1'
+guard_package='workspace-storage-guard@0.5.2'
 guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
 
 hermes mcp add workspace-storage-guard --command "$uvx_bin" --args \
@@ -88,7 +88,7 @@ Set `command` to the absolute `uvx` path. Use the following arguments and keep y
 [
 	"--default-index",
 	"https://pypi.org/simple",
-	"workspace-storage-guard@0.5.1",
+	"workspace-storage-guard@0.5.2",
 	"--config",
 	"/path/to/config.json"
 ]
@@ -107,12 +107,12 @@ Call `storage_status` on `workspace-storage-guard` in a fresh agent session. Loo
 Install the public package if you want terminal commands, agent hooks, or scheduled checks. Run the read-only `status` command to check your config.
 
 ```sh
-uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.1'
+uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.2'
 guard_python="$(uv tool dir)/workspace-storage-guard/bin/python"
-"$guard_python" -I -m storage_guard status
+storage-guard status
 ```
 
-The `workspace-storage-guard` executable starts the MCP server over stdio. Use `-I -m storage_guard` with the installed Python for CLI subcommands. To use a custom config, add `--config /path/to/config.json` before the subcommand.
+The `storage-guard` executable provides terminal commands; `workspace-storage-guard` starts the MCP server over stdio. To use a custom config, add `--config /path/to/config.json` before the subcommand. The `guard_python` path is used by the hook and LaunchAgent examples below.
 
 To upgrade, repeat `uv tool install` with `--force` and the new version. Update the `@` version in each MCP registration and start a fresh agent session.
 
@@ -195,7 +195,7 @@ guard_plist="$HOME/Library/LaunchAgents/io.github.workspace-storage-guard.plist"
 mkdir -p "$HOME/Library/LaunchAgents"
 if [ ! -e "$guard_plist" ]; then
 	curl -fL \
-		https://raw.githubusercontent.com/TonPC64/workspace-storage-guard/v0.5.1/examples/io.github.workspace-storage-guard.plist \
+		https://raw.githubusercontent.com/TonPC64/workspace-storage-guard/v0.5.2/examples/io.github.workspace-storage-guard.plist \
 		-o "$guard_plist"
 fi
 ```
@@ -293,7 +293,7 @@ gh workflow run release.yml --ref main -f tag=v0.1.0
 After the workflow succeeds, check the package from the public index.
 
 ```sh
-uvx --default-index https://pypi.org/simple workspace-storage-guard@0.5.1 --help
+uvx --default-index https://pypi.org/simple workspace-storage-guard@0.5.2 --help
 ```
 
 [Astral guide to building and publishing a package](https://docs.astral.sh/uv/guides/package/#building-and-publishing-a-package)

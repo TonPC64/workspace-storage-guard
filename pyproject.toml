@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "workspace-storage-guard"
-version = "0.5.1"
+version = "0.5.2"
 description = "Local MCP server for checking workspace storage and reclaiming generated files"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,6 +16,7 @@ Repository = "https://github.com/TonPC64/workspace-storage-guard"
 
 [project.scripts]
 workspace-storage-guard = "mcp_server:main"
+storage-guard = "storage_guard:main"
 
 [tool.setuptools]
 py-modules = ["storage_guard", "mcp_server"]
