@@ -256,10 +256,39 @@ class StorageGuardTest(unittest.TestCase):
                 patch.object(guard, "free_bytes", return_value=guard.GIB), \
                 patch.object(guard.subprocess, "run") as notify:
             for _ in range(2):
-                guard.notify_background(self.config, self.root, 2 * guard.GIB, data)
+                guard.notify_cleanup(self.config, self.root, 2 * guard.GIB, data)
         notify.assert_called_once()
         self.assertEqual(notify.call_args.args[0][0], "notify-send")
         self.assertIn("1.0 GiB free", notify.call_args.args[0][-1])
+
+    def test_cleanup_notifications_report_results_and_failures(self):
+        data = {"notify": True, "notify_cooldown_min": 30}
+        config = (self.root, 2 * guard.GIB, 3 * guard.GIB, [], None, [], data)
+        cases = (
+            ("background", "Free space was 1.0 GiB before cleanup and 3.0 GiB afterward.\n- Cleaned output.", 0),
+            ("guard", "", 0),
+            ("guard", guard.GuardError("1.0 GiB free, below the minimum. Skipped output."), 2),
+        )
+        with patch.object(guard.sys, "platform", "linux"), \
+                patch.object(guard, "read_config", return_value=config), \
+                patch.object(guard, "free_bytes", return_value=3 * guard.GIB), \
+                patch.object(guard.subprocess, "run") as notify, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for mode, result, status in cases:
+                with self.subTest(mode=mode, result=result), \
+                        patch.object(guard.sys, "argv", ["storage_guard", "--config", str(self.config), mode]), \
+                        patch.object(guard, "recover", side_effect=result if isinstance(result, Exception) else None,
+                                     return_value=result):
+                    self.assertEqual(guard.main(), status)
+            self.assertEqual(notify.call_count, 3)
+            self.assertIn("Cleaned output.", notify.call_args_list[0].args[0][-1])
+            self.assertIn("No cleanup needed.", notify.call_args_list[1].args[0][-1])
+            self.assertIn("Cleanup failed: 1.0 GiB free", notify.call_args_list[2].args[0][-1])
+
+            with patch.object(guard.sys, "argv", ["storage_guard", "guard", "--dry-run"]), \
+                    patch.object(guard, "recover", return_value="Preview"):
+                self.assertEqual(guard.main(), 0)
+            self.assertEqual(notify.call_count, 3)
 
     def test_optional_cleanup_config_rejects_unknown_actions(self):
         data = {"workspace": str(self.root), "min_free_gib": 1, "target_free_gib": 2}

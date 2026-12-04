@@ -3,7 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -180,16 +180,18 @@ def due(path, seconds):
         os.close(fd)
 
 
-def notify_background(path, workspace, minimum, data):
+def notify_cleanup(path, workspace, minimum, data, result="", *, manual=False):
     if not data.get("notify", False):
         return
-    with due(path.with_name("notification.lock"), data.get("notify_cooldown_min", 30) * 60) as fd:
-        if fd is None:
+    cooldown = nullcontext() if manual else due(path.with_name("notification.lock"),
+                                                  data.get("notify_cooldown_min", 30) * 60)
+    with cooldown as fd:
+        if not manual and fd is None:
             return
         free = free_bytes(workspace)
         disk = f"Workspace volume has {free / GIB:.1f} GiB free." if free < minimum else ""
         memory = memory_message(data.get("max_mem_used_pct"), show_processes=False)
-        message = " ".join(filter(None, (disk, memory)))
+        message = "\n".join(filter(None, (result, disk, memory)))
         if not message:
             return
         if sys.platform == "darwin":
@@ -202,7 +204,8 @@ def notify_background(path, workspace, minimum, data):
             return
         try:
             subprocess.run(command, check=True, timeout=5, capture_output=True)
-            os.pwrite(fd, b"\n", 0)
+            if not manual:
+                os.pwrite(fd, b"\n", 0)
         except (OSError, subprocess.SubprocessError) as error:
             print(f"Workspace storage guard notification: {error}", file=sys.stderr)
 
@@ -1125,14 +1128,21 @@ def main():
         else:
             enforce = args.mode == "hook"
             background = args.mode == "background"
+            notify = background or (args.mode == "guard" and not args.dry_run)
+            result = ""
             try:
                 message = recover(path, workspace, minimum, target, projects, cargo, background, generated,
                                   force=getattr(args, "force", False),
                                   dry_run=getattr(args, "dry_run", False), data=data)
+                result = message or ("No cleanup needed." if not background else "")
+            except (GuardError, KeyError, OSError, RecursionError, TypeError, ValueError,
+                    subprocess.SubprocessError) as err:
+                result = f"Cleanup failed: {err}"
+                raise
             finally:
-                if background:
+                if notify:
                     try:
-                        notify_background(path, workspace, minimum, data)
+                        notify_cleanup(path, workspace, minimum, data, result, manual=not background)
                     except OSError as err:
                         print(f"Workspace storage guard notification: {err}", file=sys.stderr)
     except (GuardError, KeyError, OSError, RecursionError, TypeError, ValueError, subprocess.SubprocessError) as err:

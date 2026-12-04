@@ -40,8 +40,8 @@ To enable workspace cleanup, install Git and add exact paths relative to `worksp
 | `containers.runtime` | `"docker"` | Uses the active local Docker context. Set to `"podman"` to use the native Podman CLI. |
 | `containers.prune_stopped` | `false` | Also prunes stopped containers created more than 24 hours ago. This deletes their writable layers. |
 | `max_mem_used_pct` | `null` | Set an integer from 1 to 100 to warn when memory use exceeds that percentage. The guard reports the five largest processes by resident memory. |
-| `notify` | `false` | Sends a desktop notification when a background check finishes below the disk minimum or above the memory threshold. Requires a graphical user session and `notify-send` on Linux. |
-| `notify_cooldown_min` | `30` | Minimum time between desktop notifications. |
+| `notify` | `false` | Sends desktop notifications with cleanup results for manual restores and background cleanup, and warnings for low disk space or high memory use. Results can include local paths and error details. Requires a graphical user session and `notify-send` on Linux. |
+| `notify_cooldown_min` | `30` | Minimum time between background notifications; manual restore notifications are not rate-limited. |
 
 The guard resolves optional command-line tools from its own `PATH`. If you use a scheduler, include the directories where you installed those tools in the scheduler's environment. [Cleanup scope and container support](usage.md#optional-cleanup-outside-the-workspace)
 
@@ -54,7 +54,7 @@ Run the registration command for each client you use. In Hermes, enable all thre
 ```sh
 uvx_bin="$(command -v uvx)"
 guard_index='https://pypi.org/simple'
-guard_package='workspace-storage-guard@0.5.3'
+guard_package='workspace-storage-guard@0.5.4'
 guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
 
 hermes mcp add workspace-storage-guard --command "$uvx_bin" --args \
@@ -88,7 +88,7 @@ Set `command` to the absolute `uvx` path. Use the following arguments and keep y
 [
 	"--default-index",
 	"https://pypi.org/simple",
-	"workspace-storage-guard@0.5.3",
+	"workspace-storage-guard@0.5.4",
 	"--config",
 	"/path/to/config.json"
 ]
@@ -107,7 +107,7 @@ Call `storage_status` on `workspace-storage-guard` in a fresh agent session. Loo
 Install the public package if you want terminal commands, agent hooks, or scheduled checks. Run the read-only `status` command to check your config.
 
 ```sh
-uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.3'
+uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.4'
 guard_python="$(uv tool dir)/workspace-storage-guard/bin/python"
 storage-guard status
 ```
@@ -195,7 +195,7 @@ guard_plist="$HOME/Library/LaunchAgents/io.github.workspace-storage-guard.plist"
 mkdir -p "$HOME/Library/LaunchAgents"
 if [ ! -e "$guard_plist" ]; then
 	curl -fL \
-		https://raw.githubusercontent.com/TonPC64/workspace-storage-guard/v0.5.3/examples/io.github.workspace-storage-guard.plist \
+		https://raw.githubusercontent.com/TonPC64/workspace-storage-guard/v0.5.4/examples/io.github.workspace-storage-guard.plist \
 		-o "$guard_plist"
 fi
 ```
@@ -293,7 +293,7 @@ gh workflow run release.yml --ref main -f tag=v0.1.0
 After the workflow succeeds, check the package from the public index.
 
 ```sh
-uvx --default-index https://pypi.org/simple workspace-storage-guard@0.5.3 --help
+uvx --default-index https://pypi.org/simple workspace-storage-guard@0.5.4 --help
 ```
 
 [Astral guide to building and publishing a package](https://docs.astral.sh/uv/guides/package/#building-and-publishing-a-package)

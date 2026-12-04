@@ -33,7 +33,7 @@ For example, register it in Codex using the package from PyPI.
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
-	--default-index https://pypi.org/simple workspace-storage-guard@0.5.3
+	--default-index https://pypi.org/simple workspace-storage-guard@0.5.4
 ```
 
 Start a fresh agent session and ask it to call `storage_status`.
