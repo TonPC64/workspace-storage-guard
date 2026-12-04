@@ -40,10 +40,18 @@ To enable workspace cleanup, install Git and add exact paths relative to `worksp
 | `containers.runtime` | `"docker"` | Uses the active local Docker context. Set to `"podman"` to use the native Podman CLI. |
 | `containers.prune_stopped` | `false` | Also prunes stopped containers created more than 24 hours ago. This deletes their writable layers. |
 | `max_mem_used_pct` | `null` | Set an integer from 1 to 100 to warn when memory use exceeds that percentage. The guard reports the five largest processes by resident memory. |
-| `notify` | `false` | Sends desktop notifications with cleanup results for manual restores and background cleanup, and warnings for low disk space or high memory use. Results can include local paths and error details. Requires a graphical user session and `notify-send` on Linux. |
-| `notify_cooldown_min` | `30` | Minimum time between background notifications; manual restore notifications are not rate-limited. |
+| `notify` | `false` | Sends desktop notifications with cleanup results for manual restores, background cleanup, and enforcing hooks, and warnings for low disk space or high memory use. Results can include local paths and error details. Requires a graphical user session and `notify-send` on Linux. |
+| `notify_cooldown_min` | `30` | Minimum time between background and enforcing hook notifications; manual restore notifications are not rate-limited. |
 
 The guard resolves optional command-line tools from its own `PATH`. If you use a scheduler, include the directories where you installed those tools in the scheduler's environment. [Cleanup scope and container support](usage.md#optional-cleanup-outside-the-workspace)
+
+After enabling `notify` and installing a CLI with this command, send a test notification without running cleanup:
+
+```sh
+storage-guard test-notification
+```
+
+The command reports whether the notification was submitted; macOS or Linux notification settings can still prevent it from appearing. On macOS, check notifications for Script Editor and the settings for screen sharing or mirroring. With a checkout, run `"$mcp_python" -I "$PWD/storage_guard.py" test-notification` from the repository root after [setting up the virtual environment](#run-from-a-checkout).
 
 ## Register the local MCP server
 
@@ -54,7 +62,7 @@ Run the registration command for each client you use. In Hermes, enable all thre
 ```sh
 uvx_bin="$(command -v uvx)"
 guard_index='https://pypi.org/simple'
-guard_package='workspace-storage-guard@0.5.4'
+guard_package='workspace-storage-guard@0.5.5'
 guard_config="${XDG_CONFIG_HOME:-$HOME/.config}/workspace-storage-guard/config.json"
 
 hermes mcp add workspace-storage-guard --command "$uvx_bin" --args \
@@ -88,7 +96,7 @@ Set `command` to the absolute `uvx` path. Use the following arguments and keep y
 [
 	"--default-index",
 	"https://pypi.org/simple",
-	"workspace-storage-guard@0.5.4",
+	"workspace-storage-guard@0.5.5",
 	"--config",
 	"/path/to/config.json"
 ]
@@ -107,7 +115,7 @@ Call `storage_status` on `workspace-storage-guard` in a fresh agent session. Loo
 Install the public package if you want terminal commands, agent hooks, or scheduled checks. Run the read-only `status` command to check your config.
 
 ```sh
-uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.4'
+uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.5'
 guard_python="$(uv tool dir)/workspace-storage-guard/bin/python"
 storage-guard status
 ```
@@ -120,7 +128,9 @@ To upgrade, repeat `uv tool install` with `--force` and the new version. Update 
 
 Use the persistent CLI installation for hooks. Replace `/absolute/path/to/guard-python` with the value of `guard_python` from the CLI installation step. Add `--config /absolute/path/to/config.json` before `hook` if the agent uses a different config location. Merge the entries into your existing settings.
 
-Advisory hooks check free space at most every ten seconds per event. When space is low, a hook requests detached cleanup and returns immediately. The session-start hooks report disk and optional memory status when a session starts. Enforcement applies to pre-tool hooks and can wait up to four minutes for cleanup.
+Advisory hooks check free space at most every ten seconds per event. When space is low, a hook requests detached cleanup and returns immediately. It tells the agent to continue work that needs little space and check storage before large downloads, builds, or installs. If recovery fails, it reports the reason and suggests retrying normal recovery only after the conditions change. The session-start hooks report disk and optional memory status when a session starts. Enforcement applies to pre-tool hooks and can wait up to four minutes for cleanup.
+
+After hook-requested background cleanup, the next supported hook sends its result to the agent once, including skipped actions and errors, even during the check cooldown. Claude and Codex receive it at session start or pre-tool use, Copilot at session start or post-tool use, and Hermes at the model hook. A result expires after one hour and is limited to 8 KiB. Sessions for the same client with configs in the same directory share one pending result; another session can receive it, and a newer result can replace it. Results can contain local paths and errors that may be sent to the model provider. Scheduled background checks do not send results to agent hooks, and a background check that does no cleanup produces no result.
 
 ### Hermes Agent
 
@@ -195,7 +205,7 @@ guard_plist="$HOME/Library/LaunchAgents/io.github.workspace-storage-guard.plist"
 mkdir -p "$HOME/Library/LaunchAgents"
 if [ ! -e "$guard_plist" ]; then
 	curl -fL \
-		https://raw.githubusercontent.com/TonPC64/workspace-storage-guard/v0.5.4/examples/io.github.workspace-storage-guard.plist \
+		https://raw.githubusercontent.com/TonPC64/workspace-storage-guard/v0.5.5/examples/io.github.workspace-storage-guard.plist \
 		-o "$guard_plist"
 fi
 ```
@@ -261,6 +271,8 @@ codex mcp add workspace-storage-guard -- "$mcp_python" "$mcp_server" --config "$
 
 Keep the checkout and virtual environment at the registered paths.
 
+To use the checkout for terminal commands and hooks, substitute `"$mcp_python" -I "$PWD/storage_guard.py"` for `storage-guard` in terminal examples. For hook commands, use the absolute paths to that Python and `storage_guard.py` instead of the installed Python's `-I -m storage_guard`. Updating an MCP registration alone does not update an installed CLI or its hooks.
+
 ## Publish a release to PyPI
 
 On the first upload, create an account-scoped [PyPI API token](https://pypi.org/manage/account/token/). From the repository checkout, run `gh secret set PYPI_API_TOKEN` and paste the token at the prompt. Once the project exists on PyPI, you can replace the secret with a project-scoped token.
@@ -293,7 +305,7 @@ gh workflow run release.yml --ref main -f tag=v0.1.0
 After the workflow succeeds, check the package from the public index.
 
 ```sh
-uvx --default-index https://pypi.org/simple workspace-storage-guard@0.5.4 --help
+uvx --default-index https://pypi.org/simple workspace-storage-guard@0.5.5 --help
 ```
 
 [Astral guide to building and publishing a package](https://docs.astral.sh/uv/guides/package/#building-and-publishing-a-package)

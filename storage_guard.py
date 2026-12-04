@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -29,6 +30,21 @@ CACHE_COMMANDS = {
     "uv": ("uv", "cache", "clean"),
     "homebrew": ("brew", "cleanup", "-s", "--prune=7"),
     "xcode-unavailable-simulators": ("xcrun", "simctl", "delete", "unavailable"),
+}
+ACTIVE_WORK = {
+    "go-build": r"(?:\S*/)?go\s+(?:build|test|run|install|vet|generate)(?:\s|$)",
+    "uv": r"(?:\S*/)?(?:uv|uvx)(?:\s|$)",
+    "npm": r"(?:(?:\S*/)?node\s+)?(?:\S*/)?npm(?:-cli\.js)?\s+(?:install|i|ci|add|update)(?:\s|$)",
+    "pnpm-store": r"(?:(?:\S*/)?node\s+)?(?:\S*/)?pnpm(?:\.cjs)?\s+(?:install|i|ci|add|update)(?:\s|$)",
+    "docker": (r"(?:(?:\S*/)?docker\s+(?:build|buildx|compose)(?:\s|$)|"
+               r"(?:\S*/)?docker-compose(?:\s|$)|"
+               r"(?:(?:\S*/)?python(?:3(?:\.\d+)?)?\s+)?(?:\S*/)?pre-commit(?:\s|$))"),
+    "podman": r"(?:\S*/)?podman\s+(?:build|compose)(?:\s|$)",
+}
+CACHE_PATH_COMMANDS = {
+    "go-build": ("env", "GOCACHE"),
+    "npm": ("config", "get", "cache"),
+    "pnpm-store": ("store", "path"),
 }
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / (
     "workspace-storage-guard/config.json"
@@ -202,12 +218,9 @@ def notify_cleanup(path, workspace, minimum, data, result="", *, manual=False):
             command = ["notify-send", "Workspace Storage Guard", message]
         else:
             return
-        try:
-            subprocess.run(command, check=True, timeout=5, capture_output=True)
-            if not manual:
-                os.pwrite(fd, b"\n", 0)
-        except (OSError, subprocess.SubprocessError) as error:
-            print(f"Workspace storage guard notification: {error}", file=sys.stderr)
+        subprocess.run(command, check=True, timeout=5, capture_output=True)
+        if not manual:
+            os.pwrite(fd, b"\n", 0)
 
 
 def cargo_busy():
@@ -297,7 +310,26 @@ def eligible(project, filesystem):
 
 
 def scan(workspace, depth=2):
-    output = subprocess.check_output(["du", "-kx", "-d", str(depth), str(workspace)], text=True)
+    progress = sys.stderr.isatty()
+    if progress:
+        started = time.monotonic()
+        finished = threading.Event()
+
+        def show_progress():
+            while not finished.wait(5):
+                print(f"\rScanning workspace... {int(time.monotonic() - started)}s elapsed",
+                      end="", file=sys.stderr, flush=True)
+
+        print("Scanning workspace... 0s elapsed", end="", file=sys.stderr, flush=True)
+        worker = threading.Thread(target=show_progress, daemon=True)
+        worker.start()
+    try:
+        output = subprocess.check_output(["du", "-kx", "-d", str(depth), str(workspace)], text=True)
+    finally:
+        if progress:
+            finished.set()
+            worker.join()
+            print(file=sys.stderr)
     sizes = []
     for line in output.splitlines():
         blocks, separator, path = line.partition("\t")
@@ -367,6 +399,22 @@ def directory_bytes(directory, deadline):
     return int(blocks) * KIB if separator and blocks.strip().isdecimal() else None
 
 
+def check_active_work(name, deadline):
+    pattern = ACTIVE_WORK.get(name)
+    if not pattern:
+        return
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GuardError(f"Could not check active work for {name}: cleanup reached its time limit.")
+        result = subprocess.run(["ps", "-axo", "command="], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, check=True, timeout=min(5, remaining))
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GuardError(f"Could not check active work for {name}: {error}") from error
+    if any(re.match(pattern, line.strip()) for line in result.stdout.splitlines()):
+        raise GuardError(f"Active {name} work is running. Retry when it finishes.")
+
+
 def measured_suffix(measured, before, after):
     if measured:
         return f" (+{format_bytes(measured)})"
@@ -432,6 +480,8 @@ def clean_cache(name, filesystem, deadline):
             if cache is None:
                 return False
             args.extend(("--cache-dir", str(cache)))
+        # shortcut: work can start after this check, coordinate processes if this becomes frequent.
+        check_active_work(name, deadline)
         run_local([executable, *args], deadline, limit=30, cwd=cwd, env=env)
         return True
 
@@ -449,6 +499,10 @@ def preview_cache(name, filesystem, deadline):
         executable = shutil.which(tool)
         if not executable:
             return f"Skipped cache {name}: {tool} is unavailable."
+        try:
+            check_active_work(name, deadline)
+        except GuardError as error:
+            return f"Skipped cache {name}: {error}"
         if name == "xcode-unavailable-simulators":
             if sys.platform != "darwin":
                 return "Skipped cache xcode-unavailable-simulators: macOS only."
@@ -470,7 +524,17 @@ def preview_cache(name, filesystem, deadline):
             size = directory_bytes(cache, deadline)
             detail = f" ({format_bytes(size)})" if size is not None else ""
             return f"Would clean cache uv{detail}."
-        return f"Would clean cache {name} ({' '.join((tool, *args))})."
+        detail = ""
+        if name in CACHE_PATH_COMMANDS:
+            try:
+                path = Path(run_local([executable, *CACHE_PATH_COMMANDS[name]], deadline,
+                                      cwd=Path.home(), env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")).strip())
+                size = directory_bytes(path, deadline) if path.is_absolute() and path.is_dir() else None
+                if size is not None:
+                    detail = f"; cache size {format_bytes(size)}, not necessarily all reclaimable"
+            except (GuardError, OSError, subprocess.SubprocessError):
+                pass
+        return f"Would clean cache {name} ({' '.join((tool, *args))}{detail})."
 
     try:
         directory, reason = inspect_derived_data(filesystem, deadline)
@@ -670,6 +734,10 @@ def clean_containers(workspace, target, settings, deadline):
     runtime = local_container_runtime(engine, deadline)
     if not runtime:
         return []
+    try:
+        check_active_work(engine, deadline)
+    except GuardError as error:
+        return [f"Skipped containers ({engine}): {error}"]
     cli, vm, restart = runtime
     try:
         root = container_data_root(cli, engine, deadline)
@@ -728,6 +796,10 @@ def preview_containers(settings, deadline):
     runtime = local_container_runtime(engine, deadline)
     if not runtime:
         return f"Skipped containers ({engine}): no active local runtime."
+    try:
+        check_active_work(engine, deadline)
+    except GuardError as error:
+        return f"Skipped containers ({engine}): {error}"
     cli, vm, restart = runtime
     label = restart or engine.capitalize()
     try:
@@ -1024,30 +1096,77 @@ def hook_context(client, event, message):
         print(message, file=sys.stderr)
 
 
+def save_hook_result(path, client, result):
+    if not client or not result:
+        return
+    fd = os.open(path.with_name(f"hook-result-{client}.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        file.seek(0)
+        file.write(result.encode("utf-8")[:8192])
+        file.flush()
+        file.truncate()
+
+
+def take_hook_result(path, client, event):
+    supported = ((client in ("claude", "codex") and event in ("tool", "session-start"))
+                 or (client == "copilot" and event in ("session-start", "post-tool"))
+                 or (client == "hermes" and event == "model"))
+    if not supported:
+        return ""
+    with due(path.with_name(f"hook-result-{client}.lock"), 0) as fd:
+        if fd is None:
+            return ""
+        info = os.fstat(fd)
+        if not info.st_size:
+            return ""
+        message = os.pread(fd, 8192, 0).decode("utf-8", errors="replace")
+        os.ftruncate(fd, 0)
+        return message if 0 <= time.time() - info.st_mtime < 3600 else ""
+
+
 def advisory_hook(path, workspace, minimum, target, data, event, client):
     first_status = event == "session-start"
+    try:
+        result = take_hook_result(path, client, event)
+    except OSError as error:
+        print(f"Workspace storage guard hook result: {error}", file=sys.stderr)
+        result = ""
+    if result:
+        result = f"Storage recovery: {result}"
+        if result.startswith("Storage recovery: Cleanup failed:"):
+            result += ("\nReport unresolved low space and continue work that needs little disk space. "
+                       "Retry normal recovery when the reported conditions change; "
+                       "do not force cleanup without an explicit user request.")
     check_file = f"hook-{event}.lock"
     with due(path.with_name(check_file), 0 if first_status else HOOK_CHECK_INTERVAL) as fd:
         if fd is None:
+            hook_context(client, event, result)
             return
         free = free_bytes(workspace)
         disk = status_summary(free, minimum, target) if first_status else ""
         if free < minimum:
-            disk = (f"Disk space is low ({free / GIB:.1f} GiB free). "
-                    "Avoid large downloads, builds, and installs until space recovers.")
+            disk = f"Disk space is low ({free / GIB:.1f} GiB free)."
             with due(path.with_name("cleanup-request.lock"), HOOK_CHECK_INTERVAL) as request:
                 if request is not None:
                     try:
                         subprocess.Popen(
-                            [sys.executable, str(Path(__file__).resolve()), "--config", str(path), "background"],
+                            [sys.executable, str(Path(__file__).resolve()), "--config", str(path), "background",
+                             "--hook-client", client],
                             cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True,
                         )
                         os.pwrite(request, b"\n", 0)
+                        disk += " Automatic recovery was requested in the background."
                     except OSError as error:
                         print(f"Workspace storage guard: {error}", file=sys.stderr)
+                        disk += " Could not request automatic recovery; use restore_storage without force if available."
+                else:
+                    disk += " Automatic recovery was recently requested; it may still be running."
+            disk += (" Continue work that needs little disk space; check storage_status before large downloads, "
+                     "builds, or installs and resume them when space is sufficient.")
         memory = memory_message(data.get("max_mem_used_pct"), status=first_status)
-        hook_context(client, event, " ".join(filter(None, (disk, memory))))
+        hook_context(client, event, "\n".join(filter(None, (disk, memory, result))))
         os.pwrite(fd, b"\n", 0)
 
 
@@ -1083,8 +1202,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("status", "background"):
+    for mode in ("status", "test-notification"):
         commands.add_parser(mode)
+    background_command = commands.add_parser("background")
+    background_command.add_argument("--hook-client", choices=("claude", "codex", "copilot", "hermes"),
+                                    help=argparse.SUPPRESS)
     scan_command = commands.add_parser("scan")
     scan_command.add_argument("--depth", type=scan_depth, default=2,
                               help="maximum directory depth to report (default: 2)")
@@ -1117,6 +1239,13 @@ def main():
                 memory_message(data.get("max_mem_used_pct"), status=True),
                 containers,
             )))
+        elif args.mode == "test-notification":
+            if not data.get("notify", False):
+                raise GuardError('Enable "notify" in the config before testing notifications.')
+            if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+                raise GuardError("Desktop notifications are supported only on macOS and Linux.")
+            notify_cleanup(path, workspace, minimum, data, "This is a test notification.", manual=True)
+            message = "Test notification submitted. Check your desktop notification settings if it does not appear."
         elif args.mode == "scan":
             message = (
                 f"{free_bytes(workspace) / GIB:.1f} GiB free on the workspace volume.\n"
@@ -1128,22 +1257,27 @@ def main():
         else:
             enforce = args.mode == "hook"
             background = args.mode == "background"
-            notify = background or (args.mode == "guard" and not args.dry_run)
+            notify = background or enforce or (args.mode == "guard" and not args.dry_run)
             result = ""
             try:
                 message = recover(path, workspace, minimum, target, projects, cargo, background, generated,
                                   force=getattr(args, "force", False),
                                   dry_run=getattr(args, "dry_run", False), data=data)
-                result = message or ("No cleanup needed." if not background else "")
+                result = message or ("No cleanup needed." if args.mode == "guard" else "")
             except (GuardError, KeyError, OSError, RecursionError, TypeError, ValueError,
                     subprocess.SubprocessError) as err:
                 result = f"Cleanup failed: {err}"
                 raise
             finally:
-                if notify:
+                if background and result:
                     try:
-                        notify_cleanup(path, workspace, minimum, data, result, manual=not background)
-                    except OSError as err:
+                        save_hook_result(path, args.hook_client, result)
+                    except (OSError, UnicodeError) as err:
+                        print(f"Workspace storage guard hook result: {err}", file=sys.stderr)
+                if notify and (not enforce or result):
+                    try:
+                        notify_cleanup(path, workspace, minimum, data, result, manual=args.mode == "guard")
+                    except (OSError, subprocess.SubprocessError) as err:
                         print(f"Workspace storage guard notification: {err}", file=sys.stderr)
     except (GuardError, KeyError, OSError, RecursionError, TypeError, ValueError, subprocess.SubprocessError) as err:
         if args.mode == "hook" and not enforce:

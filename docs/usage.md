@@ -51,23 +51,27 @@ storage-guard scan
 storage-guard scan --depth 3
 ```
 
+In a terminal, the CLI shows elapsed time while the scan runs. It does not estimate percentage complete or time remaining.
+
 ## Reclaim storage
 
 ### Preview cleanup (dry run)
 
 > Call `restore_storage` on `workspace-storage-guard` with `{"dry_run": true}` and report what would be cleaned and why any configured paths would be skipped.
 
-Dry-run mode inspects configured Cargo projects, `disposable_paths`, enabled caches, and container runtimes without deleting files. It estimates reclaimable workspace output and lists the exact skip reason for any ineligible target, even when free space currently meets `min_free_gib`.
+Dry-run mode inspects configured Cargo projects, `disposable_paths`, enabled caches, and container runtimes without deleting files. It estimates eligible workspace output where sizes can be measured and reports skip reasons, even when free space currently meets `min_free_gib`. The result is a preview, not a guarantee: files and running processes can change before cleanup.
 
 ```sh
 storage-guard guard --dry-run
 ```
 
+Add `--force` to preview a forced cleanup. Caches and containers remain subject to the target threshold in either preview.
+
 ### Run normal cleanup
 
 > Call `restore_storage` on `workspace-storage-guard` with `{"force": false}` and report what it did. Then call `storage_status` to show how much space is free.
 
-When free space is below `min_free_gib`, the guard tries the Cargo allowlist first and then `disposable_paths`. It stops when it reaches `target_free_gib` or runs out of candidates, reporting each cleaned item and any skipped or failed candidates.
+When free space is below `min_free_gib`, the guard tries the Cargo allowlist first and then `disposable_paths`. It stops when it reaches `target_free_gib` or runs out of candidates, reporting each cleaned item and any skipped or failed candidates. If space remains below the minimum, it reports an error with the available details. When no cleanup is needed, the terminal command produces no result.
 
 ```sh
 storage-guard guard
@@ -88,6 +92,8 @@ Forced cleanup still uses the cleanup lock and the same eligibility checks. The 
 ## Optional cleanup outside the workspace
 
 When workspace cleanup leaves the host below the target, the guard tries the names in `cache_cleanup` in order. It skips missing commands and gives each action a time limit. Caches may have to be rebuilt or downloaded the next time you use the tool.
+
+Before cleaning Go, uv, npm, or pnpm caches, the guard checks process command lines for related work and skips the cleaner if work is active or the check fails. It also checks for Docker or Podman builds before container cleanup. Dry runs report these skips and, when available, the size of the Go, npm, or pnpm cache; its full size may not be reclaimable. These checks cannot detect every process or prevent work from starting after a check.
 
 | Name | Action |
 | --- | --- |

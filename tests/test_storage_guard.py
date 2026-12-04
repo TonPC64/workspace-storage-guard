@@ -60,6 +60,27 @@ class StorageGuardTest(unittest.TestCase):
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("non-negative integer", invalid.stderr)
 
+    def test_scan_shows_terminal_progress_without_changing_results(self):
+        output = f"1024\t{self.root}\n"
+        progress = io.StringIO()
+
+        def scan_output(*args, **kwargs):
+            self.assertIn("Scanning workspace... 0s elapsed", progress.getvalue())
+            return output
+
+        with patch.object(progress, "isatty", return_value=True), \
+                contextlib.redirect_stderr(progress), \
+                patch.object(guard.subprocess, "check_output", side_effect=scan_output):
+            result = guard.scan(self.root)
+        self.assertIn(str(self.root), result)
+        self.assertTrue(progress.getvalue().endswith("\n"))
+
+        progress = io.StringIO()
+        with contextlib.redirect_stderr(progress), \
+                patch.object(guard.subprocess, "check_output", return_value=output):
+            self.assertEqual(guard.scan(self.root), result)
+        self.assertEqual(progress.getvalue(), "")
+
     def test_healthy_disk_skips_cleanup(self):
         with patch.object(guard, "free_bytes", return_value=60 * guard.GIB):
             self.assertEqual(self.recover(Path("/missing/cargo")), "")
@@ -230,10 +251,91 @@ class StorageGuardTest(unittest.TestCase):
                 guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, {}, "tool", "codex")
         output = json.loads(out.getvalue())["hookSpecificOutput"]
         self.assertIn("Disk space is low (1.0 GiB free)", output["additionalContext"])
+        self.assertIn("Automatic recovery was requested in the background", output["additionalContext"])
+        self.assertIn("check storage_status", output["additionalContext"])
         start.assert_called_once()
-        self.assertEqual(start.call_args.args[0][-1], "background")
+        self.assertEqual(start.call_args.args[0][-3:], ["background", "--hook-client", "codex"])
         self.assertTrue(start.call_args.kwargs["start_new_session"])
         free.assert_called_once_with(self.root)
+
+        with patch.object(guard, "free_bytes", return_value=guard.GIB), \
+                patch.object(guard.subprocess, "Popen") as start, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB,
+                                {}, "session-start", "codex")
+        self.assertIn("recently requested", json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"])
+        start.assert_not_called()
+
+    def test_background_hook_results_report_success_and_failure_once(self):
+        config = (self.root, 2 * guard.GIB, 3 * guard.GIB, [], None, [], {})
+        cases = (("claude", "tool"), ("claude", "session-start"),
+                 ("codex", "tool"), ("codex", "session-start"),
+                 ("copilot", "session-start"), ("copilot", "post-tool"), ("hermes", "model"))
+        for client, event in cases:
+            for result in ("Cleaned output. Skipped cache: active work.", guard.GuardError("Still low")):
+                with self.subTest(client=client, event=event, result=result):
+                    argv = ["storage_guard", "--config", str(self.config), "background", "--hook-client", client]
+                    with patch.object(guard.sys, "argv", argv), patch.object(guard, "read_config", return_value=config), \
+                            patch.object(guard, "recover", side_effect=result if isinstance(result, Exception) else None,
+                                         return_value=result), patch.object(guard, "notify_cleanup") as notify, \
+                            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(guard.main(), 2 if isinstance(result, Exception) else 0)
+                        notify.assert_called_once()
+                    out = io.StringIO()
+                    with patch.object(guard, "free_bytes", return_value=4 * guard.GIB), \
+                            contextlib.redirect_stdout(out):
+                        guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, {}, event, client)
+                    payload = json.loads(out.getvalue())
+                    context = payload.get("hookSpecificOutput", payload).get("additionalContext", payload.get("context"))
+                    self.assertIn("Cleanup failed: Still low" if isinstance(result, Exception) else result, context)
+                    if isinstance(result, Exception):
+                        self.assertIn("Retry normal recovery when the reported conditions change", context)
+                        self.assertIn("do not force cleanup without an explicit user request", context)
+                    self.assertEqual(guard.take_hook_result(self.config, client, event), "")
+
+    def test_advisory_hook_reports_when_recovery_cannot_start(self):
+        with patch.object(guard, "free_bytes", return_value=guard.GIB), \
+                patch.object(guard.subprocess, "Popen", side_effect=OSError("unavailable")), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, {}, "tool", "codex")
+        context = json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Could not request automatic recovery", context)
+        self.assertIn("restore_storage without force", context)
+
+    def test_hook_result_cooldown_expiry_and_client_isolation(self):
+        guard.save_hook_result(self.config, "codex", "First result, much longer")
+        guard.save_hook_result(self.config, "codex", "Short")
+        guard.save_hook_result(self.config, "copilot", "Copilot result")
+        self.assertEqual(guard.take_hook_result(self.config, "copilot", "tool"), "")
+        with guard.due(self.config.with_name("hook-tool.lock"), 0) as fd:
+            os.pwrite(fd, b"\n", 0)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, {}, "tool", "codex")
+        self.assertIn("Storage recovery: Short", json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(guard.take_hook_result(self.config, "copilot", "post-tool"), "Copilot result")
+        guard.save_hook_result(self.config, "codex", "Expired")
+        old = time.time() - 3601
+        os.utime(self.config.with_name("hook-result-codex.lock"), (old, old))
+        self.assertEqual(guard.take_hook_result(self.config, "codex", "tool"), "")
+        self.assertEqual(guard.take_hook_result(self.config, "codex", "tool"), "")
+
+    def test_background_noop_and_mailbox_errors_do_not_interrupt(self):
+        config = (self.root, 2 * guard.GIB, 3 * guard.GIB, [], None, [], {})
+        argv = ["storage_guard", "--config", str(self.config), "background", "--hook-client", "codex"]
+        with patch.object(guard.sys, "argv", argv), patch.object(guard, "read_config", return_value=config), \
+                patch.object(guard, "notify_cleanup") as notify, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(guard, "recover", return_value=""), patch.object(guard, "save_hook_result") as save:
+                self.assertEqual(guard.main(), 0)
+                save.assert_not_called()
+            with patch.object(guard, "recover", return_value="Cleaned"), \
+                    patch.object(guard, "save_hook_result", side_effect=OSError("unavailable")):
+                self.assertEqual(guard.main(), 0)
+            self.assertEqual(notify.call_count, 2)
+        with patch.object(guard, "take_hook_result", side_effect=OSError("unavailable")), \
+                patch.object(guard, "free_bytes", return_value=4 * guard.GIB), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, {}, "tool", "codex")
 
     def test_session_start_includes_status_with_an_enforcing_config(self):
         with patch.object(guard, "free_bytes", return_value=4 * guard.GIB), \
@@ -260,6 +362,49 @@ class StorageGuardTest(unittest.TestCase):
         notify.assert_called_once()
         self.assertEqual(notify.call_args.args[0][0], "notify-send")
         self.assertIn("1.0 GiB free", notify.call_args.args[0][-1])
+
+    def test_cli_test_notification_reports_success_and_errors(self):
+        self.config.write_text(json.dumps({
+            "workspace": str(self.root), "min_free_gib": 1, "target_free_gib": 1, "notify": True,
+        }))
+        argv = ["storage_guard", "--config", str(self.config), "test-notification"]
+        with patch.object(guard.sys, "argv", argv), patch.object(guard.sys, "platform", "darwin"), \
+                patch.object(guard.subprocess, "run") as notify, \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(guard.main(), 0)
+            self.assertIn("Test notification submitted", out.getvalue())
+            self.assertIn("This is a test notification.", notify.call_args.args[0][-1])
+            notify.side_effect = OSError("notification unavailable")
+            self.assertEqual(guard.main(), 2)
+            self.assertIn("notification unavailable", err.getvalue())
+            self.config.write_text(json.dumps({
+                "workspace": str(self.root), "min_free_gib": 1, "target_free_gib": 1, "notify": False,
+            }))
+            self.assertEqual(guard.main(), 2)
+            self.assertIn('Enable "notify"', err.getvalue())
+            self.assertEqual(notify.call_count, 2)
+
+    def test_enforcing_hook_notifies_cleanup_outcomes(self):
+        data = {"notify": True, "hook_mode": "enforce"}
+        config = (self.root, 2 * guard.GIB, 3 * guard.GIB, [], None, [], data)
+        argv = ["storage_guard", "--config", str(self.config), "hook", "codex"]
+        with patch.object(guard.sys, "argv", argv), patch.object(guard, "storage_tool_call", return_value=False), \
+                patch.object(guard, "read_config", return_value=config), \
+                patch.object(guard, "notify_cleanup") as notify, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(guard, "recover", return_value=""):
+                self.assertEqual(guard.main(), 0)
+                notify.assert_not_called()
+            with patch.object(guard, "recover", return_value="Cleaned output."):
+                self.assertEqual(guard.main(), 0)
+                self.assertEqual(notify.call_args.args[-1], "Cleaned output.")
+                self.assertFalse(notify.call_args.kwargs["manual"])
+            with patch.object(guard, "recover", side_effect=guard.GuardError("Still low")):
+                self.assertEqual(guard.main(), 2)
+                self.assertEqual(notify.call_args.args[-1], "Cleanup failed: Still low")
+            notify.side_effect = OSError("notification unavailable")
+            with patch.object(guard, "recover", return_value="Cleaned output."):
+                self.assertEqual(guard.main(), 0)
 
     def test_cleanup_notifications_report_results_and_failures(self):
         data = {"notify": True, "notify_cooldown_min": 30}
@@ -323,12 +468,73 @@ class StorageGuardTest(unittest.TestCase):
             containers.assert_not_called()
         self.assertIn("3.0 GiB afterward", result)
 
+    def test_active_work_blocks_cleanup_and_dry_run(self):
+        deadline = time.monotonic() + 30
+        filesystem = self.root.stat().st_dev
+        commands = {
+            "go-build": "/usr/local/bin/go build ./...",
+            "uv": "/usr/local/bin/uv tool uvx server",
+            "npm": "/usr/bin/node /usr/local/lib/npm-cli.js install",
+            "pnpm-store": "/usr/bin/node /usr/local/bin/pnpm.cjs install",
+        }
+        cache = self.root / "uv-cache"
+        cache.mkdir()
+        shutil.copyfile(self.project / "target/CACHEDIR.TAG", cache / "CACHEDIR.TAG")
+        with patch.object(guard.shutil, "which", return_value="/bin/tool"), \
+                patch.object(guard, "run_local", return_value=str(cache)) as run:
+            for name, command in commands.items():
+                with self.subTest(name=name), patch.object(guard.subprocess, "run", return_value=
+                        subprocess.CompletedProcess(["ps"], 0, stdout=command)):
+                    with self.assertRaisesRegex(guard.GuardError, "Active .* work is running"):
+                        guard.clean_cache(name, filesystem, deadline)
+                    self.assertIn("Active", guard.preview_cache(name, filesystem, deadline))
+            self.assertEqual([call.args[0] for call in run.call_args_list], [["/bin/tool", "cache", "dir"]])
+
+        with patch.object(guard, "local_container_runtime", return_value=(["docker"], [], "")), \
+                patch.object(guard.subprocess, "run", return_value=
+                             subprocess.CompletedProcess(["ps"], 0, stdout="/usr/bin/docker build .")), \
+                patch.object(guard, "run_local") as run:
+            self.assertIn("Active docker work", guard.clean_containers(self.root, 1, {}, deadline)[0])
+            self.assertIn("Active docker work", guard.preview_containers({}, deadline))
+            run.assert_not_called()
+
+    def test_active_work_check_fails_closed_and_ignores_unrelated_commands(self):
+        deadline = time.monotonic() + 30
+        with patch.object(guard.subprocess, "run", return_value=
+                          subprocess.CompletedProcess(["ps"], 0, stdout="/usr/bin/echo go build\n")):
+            guard.check_active_work("go-build", deadline)
+        for failure in (OSError("ps unavailable"), subprocess.TimeoutExpired("ps", 5),
+                        subprocess.CalledProcessError(1, "ps")):
+            with self.subTest(failure=failure), patch.object(guard.subprocess, "run", side_effect=failure):
+                with self.assertRaisesRegex(guard.GuardError, "Could not check active work"):
+                    guard.check_active_work("uv", deadline)
+        with patch.object(guard.subprocess, "run", side_effect=OSError("ps unavailable")), \
+                patch.object(guard.shutil, "which", return_value="/bin/go"), \
+                patch.object(guard, "local_container_runtime", return_value=(["docker"], [], "")), \
+                patch.object(guard, "run_local") as run:
+            with self.assertRaisesRegex(guard.GuardError, "Could not check active work"):
+                guard.clean_cache("go-build", self.root.stat().st_dev, deadline)
+            self.assertIn("Could not check active work", guard.preview_cache("go-build", 0, deadline))
+            self.assertIn("Could not check active work", guard.clean_containers(self.root, 1, {}, deadline)[0])
+            self.assertIn("Could not check active work", guard.preview_containers({}, deadline))
+            run.assert_not_called()
+
+    def test_cache_preview_reports_size_without_promising_reclaimable_bytes(self):
+        deadline = time.monotonic() + 30
+        with patch.object(guard.shutil, "which", return_value="/bin/pnpm"), \
+                patch.object(guard, "check_active_work"), \
+                patch.object(guard, "run_local", return_value=str(self.root)), \
+                patch.object(guard, "directory_bytes", return_value=2 * guard.GIB):
+            preview = guard.preview_cache("pnpm-store", self.root.stat().st_dev, deadline)
+        self.assertIn("cache size 2.0 GiB, not necessarily all reclaimable", preview)
+
     def test_missing_cache_tool_is_skipped(self):
         with patch.object(guard.shutil, "which", return_value=None), \
                 patch.object(guard, "run_local") as run:
             guard.clean_cache("npm", self.root.stat().st_dev, time.monotonic() + 30)
         run.assert_not_called()
 
+    @patch.object(guard, "check_active_work", lambda *args: None)
     def test_uv_cleanup_requires_a_tagged_cache_outside_the_running_environment(self):
         cache = self.root / "uv cache"
         cache.mkdir()
@@ -527,6 +733,7 @@ class StorageGuardTest(unittest.TestCase):
         self.assertIn("2.0 of 4.0 GiB (50%)", result)
         self.assertIn("read-only. Free host space, then restart Rancher Desktop.", result)
 
+    @patch.object(guard, "check_active_work", lambda *args: None)
     def test_container_cleanup_skips_prune_if_vm_is_read_only(self):
         runtime = (["docker"], ["rdctl", "shell"], "Rancher Desktop")
         with patch.object(guard, "local_docker", return_value=runtime), \
@@ -537,6 +744,7 @@ class StorageGuardTest(unittest.TestCase):
         run.assert_not_called()
         self.assertIn("read-only", result[0])
 
+    @patch.object(guard, "check_active_work", lambda *args: None)
     def test_container_cleanup_stops_at_first_read_only_engine_error(self):
         cli = ["docker", "--host", "unix:///tmp/kiri.sock"]
         commands = [["info", "--format", "{{.DockerRootDir}}"], ["system", "df"], ["image", "prune", "-f"]]
@@ -552,6 +760,7 @@ class StorageGuardTest(unittest.TestCase):
                 [*cli, *called] for called in commands[:index + 1]
             ])
 
+    @patch.object(guard, "check_active_work", lambda *args: None)
     def test_kiri_reclaims_host_space_after_allowlisted_prunes(self):
         cli = ["docker", "--host", "unix:///tmp/kiri.sock"]
         with patch.object(guard, "local_docker", return_value=(cli, [], "Kiri")), \
@@ -570,6 +779,7 @@ class StorageGuardTest(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["env"]["KIRI_SOCKET"], "/tmp/kiri.sock")
         self.assertEqual(run.call_args.kwargs["limit"], 30)
 
+    @patch.object(guard, "check_active_work", lambda *args: None)
     def test_container_cleanup_only_prunes_opted_in_resources_and_trims_verified_mount(self):
         runtime = (["docker"], ["colima", "--profile", "dev", "ssh", "--"], "Colima")
         for stopped in (False, True):
@@ -590,6 +800,7 @@ class StorageGuardTest(unittest.TestCase):
             self.assertEqual([call.args[0] for call in run.call_args_list], expected)
             self.assertEqual(result, [])
 
+    @patch.object(guard, "check_active_work", lambda *args: None)
     def test_podman_prune_uses_native_graph_root_and_preserves_other_resources(self):
         cli = ["podman", "--remote=false"]
         deadline = time.monotonic() + 30
@@ -606,6 +817,7 @@ class StorageGuardTest(unittest.TestCase):
         self.assertEqual(result, [])
 
     @unittest.skipUnless(shutil.which("lsof") and shutil.which("cargo"), "lsof and Cargo required")
+    @patch.object(guard, "check_active_work", lambda *args: None)
     def test_dry_run_previews_eligible_and_skipped_targets_without_deleting(self):
         (self.project / ".gitignore").write_text("/target/\n/stale/\n/recent/\n")
         stale = self.project / "stale"

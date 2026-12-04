@@ -33,7 +33,7 @@ For example, register it in Codex using the package from PyPI.
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
-	--default-index https://pypi.org/simple workspace-storage-guard@0.5.4
+	--default-index https://pypi.org/simple workspace-storage-guard@0.5.5
 ```
 
 Start a fresh agent session and ask it to call `storage_status`.
@@ -50,7 +50,7 @@ Your workspace path and allowlists live in a per-user local config. Scan results
 
 ## Automate checks
 
-Run Storage Guard from the terminal, add advisory hooks to your agents, or schedule checks with a macOS LaunchAgent. The example LaunchAgent runs at sign-in and every five minutes. Enable desktop notifications for low disk space or high memory use. [Hook and LaunchAgent setup](docs/setup.md#connect-agent-hooks)
+Run Storage Guard from the terminal, add advisory hooks to your agents, or schedule checks with a macOS LaunchAgent. The example LaunchAgent runs at sign-in and every five minutes. Advisory hooks can report recovery results to the agent; desktop notifications can also report results or warn about low disk space and high memory use. [Hook and LaunchAgent setup](docs/setup.md#connect-agent-hooks)
 
 [Publish a release to PyPI](docs/setup.md#publish-a-release-to-pypi)
 
