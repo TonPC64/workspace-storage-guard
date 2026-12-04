@@ -53,6 +53,16 @@ storage-guard scan --depth 3
 
 In a terminal, the CLI shows elapsed time while the scan runs. It does not estimate percentage complete or time remaining.
 
+### Find developer caches
+
+> Call `scan_caches` on `workspace-storage-guard` and report developer cache disk usage.
+
+The scan reports Go build and module caches, npm, pnpm, pip, uv and Homebrew caches, Cargo registry and Git caches, and Xcode DerivedData on macOS. It does not require cache cleanup to be enabled and does not delete anything. Missing tools, inaccessible directories, and timed-out measurements are reported as unavailable. Sizes may overlap and are not necessarily reclaimable. Local paths are included in the output and may be sent to your agent's model provider.
+
+```sh
+storage-guard scan-caches
+```
+
 ## Reclaim storage
 
 ### Preview cleanup (dry run)
@@ -87,7 +97,7 @@ Review your allowlists first. Forced cleanup can remove every eligible directory
 storage-guard guard --force
 ```
 
-Forced cleanup still uses the cleanup lock and the same eligibility checks. The free-space target still applies to global caches and container cleanup. With `"hook_mode": "enforce"`, use the three MCP storage tools if the pre-tool hook blocks regular agent calls below the minimum.
+Forced cleanup still uses the cleanup lock and the same eligibility checks. The free-space target still applies to global caches and container cleanup. With `"hook_mode": "enforce"`, use the MCP storage tools if the pre-tool hook blocks regular agent calls below the minimum.
 
 ## Optional cleanup outside the workspace
 
@@ -140,7 +150,7 @@ A process can reopen generated files after the guard checks them or use them fro
 
 Start a fresh session after adding or switching the server. Ask your agent to call `storage_status`. If you need to check the registration, use the command for your client.
 
-- **Hermes Agent.** Run `hermes mcp test workspace-storage-guard` and look for **Connected** and three tools.
+- **Hermes Agent.** Run `hermes mcp test workspace-storage-guard` and look for **Connected** and four tools.
 - **Claude Code.** Run `claude mcp get workspace-storage-guard` and look for **Connected**. The output also shows the command and arguments.
-- **GitHub Copilot CLI.** Run `/mcp get workspace-storage-guard` inside the session and look for three tools.
+- **GitHub Copilot CLI.** Run `/mcp get workspace-storage-guard` inside the session and look for four tools.
 - **Codex.** Run `codex mcp get workspace-storage-guard` to inspect the saved command and arguments. The `storage_status` call verifies the live connection.

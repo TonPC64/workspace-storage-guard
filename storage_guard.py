@@ -46,6 +46,15 @@ CACHE_PATH_COMMANDS = {
     "npm": ("config", "get", "cache"),
     "pnpm-store": ("store", "path"),
 }
+CACHE_SCAN_COMMANDS = {
+    "go-build": ("go", *CACHE_PATH_COMMANDS["go-build"]),
+    "go-modules": ("go", "env", "GOMODCACHE"),
+    "npm": ("npm", *CACHE_PATH_COMMANDS["npm"]),
+    "pnpm-store": ("pnpm", *CACHE_PATH_COMMANDS["pnpm-store"]),
+    "pip": ("pip3", "cache", "dir"),
+    "uv": ("uv", "cache", "dir"),
+    "homebrew": ("brew", "--cache"),
+}
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / (
     "workspace-storage-guard/config.json"
 )
@@ -53,6 +62,7 @@ MCP_SERVER = "workspace-storage-guard"
 MCP_TOOLS = {
     "storage_status": "status",
     "scan_storage": "scan",
+    "scan_caches": "scan-caches",
     "restore_storage": "guard",
 }
 # shortcut: default disk locations only, consult vendor settings if relocated disks need reporting.
@@ -397,6 +407,50 @@ def directory_bytes(directory, deadline):
         return None
     blocks, separator, _ = output.partition("\t")
     return int(blocks) * KIB if separator and blocks.strip().isdecimal() else None
+
+
+def scan_caches(deadline):
+    sizes, unavailable = [], []
+    home = Path.home()
+    cargo_home = Path(os.environ.get("CARGO_HOME") or home / ".cargo").expanduser()
+    paths = {
+        "cargo-registry": cargo_home / "registry",
+        "cargo-git": cargo_home / "git",
+    }
+    if sys.platform == "darwin":
+        paths["xcode-derived-data"] = home / "Library/Developer/Xcode/DerivedData"
+    for name, command in CACHE_SCAN_COMMANDS.items():
+        executable = shutil.which(command[0])
+        if not executable:
+            unavailable.append(f"{name}: tool unavailable")
+            continue
+        try:
+            output = run_local([executable, *command[1:]], deadline, cwd=home,
+                               env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")).strip()
+            path = Path(output)
+            if not output or not path.is_absolute():
+                raise ValueError("invalid cache path")
+            paths[name] = path
+        except (GuardError, OSError, ValueError, subprocess.SubprocessError):
+            unavailable.append(f"{name}: cache path unavailable")
+    for name, path in paths.items():
+        try:
+            if not path.is_absolute():
+                raise ValueError("relative cache path")
+            if not path.is_dir():
+                unavailable.append(f"{name}: directory unavailable")
+                continue
+            size = directory_bytes(path.resolve(), deadline)
+            if size is None:
+                unavailable.append(f"{name}: size unavailable")
+            else:
+                sizes.append((size, name, path))
+        except (GuardError, OSError, RuntimeError, ValueError):
+            unavailable.append(f"{name}: size unavailable")
+    lines = ["Developer cache disk usage (sizes are not necessarily reclaimable):"]
+    lines.extend(f"- {name}: {format_bytes(size)} ({path})" for size, name, path in sorted(sizes, reverse=True))
+    lines.extend(f"- {item}" for item in unavailable)
+    return "\n".join(lines)
 
 
 def check_active_work(name, deadline):
@@ -1202,7 +1256,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("status", "test-notification"):
+    for mode in ("status", "test-notification", "scan-caches"):
         commands.add_parser(mode)
     background_command = commands.add_parser("background")
     background_command.add_argument("--hook-client", choices=("claude", "codex", "copilot", "hermes"),
@@ -1251,6 +1305,8 @@ def main():
                 f"{free_bytes(workspace) / GIB:.1f} GiB free on the workspace volume.\n"
                 f"{scan(workspace, args.depth)}"
             )
+        elif args.mode == "scan-caches":
+            message = scan_caches(time.monotonic() + 180)
         elif args.mode == "hook" and (args.event != "tool" or data.get("hook_mode") != "enforce"):
             advisory_hook(path, workspace, minimum, target, data, args.event, client)
             return 0

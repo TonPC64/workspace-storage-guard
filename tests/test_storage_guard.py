@@ -81,6 +81,34 @@ class StorageGuardTest(unittest.TestCase):
             self.assertEqual(guard.scan(self.root), result)
         self.assertEqual(progress.getvalue(), "")
 
+    def test_scan_caches_reports_external_usage_and_unavailable_tools(self):
+        build = self.root / "build-cache"
+        modules = self.root / "module-cache"
+        build.mkdir()
+        modules.mkdir()
+        commands = {"go-build": ("go", "env", "GOCACHE"), "go-modules": ("go", "env", "GOMODCACHE"),
+                    "npm": ("npm", "config", "get", "cache"), "pip": ("pip3", "cache", "dir")}
+
+        def find_tool(name):
+            return f"/bin/{name}" if name in ("go", "npm") else None
+
+        def get_path(command, *args, **kwargs):
+            return {"GOCACHE": str(build), "GOMODCACHE": str(modules), "cache": "relative"}[command[-1]]
+
+        with patch.object(guard, "CACHE_SCAN_COMMANDS", commands), \
+                patch.object(guard.shutil, "which", side_effect=find_tool), \
+                patch.object(guard, "run_local", side_effect=get_path), \
+                patch.object(guard, "directory_bytes", side_effect=lambda path, _: (
+                    2 * guard.GIB if path == modules else guard.GIB)), \
+                patch.dict(os.environ, {"CARGO_HOME": str(self.root / "missing-cargo")}):
+            result = guard.scan_caches(time.monotonic() + 10)
+        self.assertIn(f"go-build: 1.0 GiB ({build})", result)
+        self.assertIn(f"go-modules: 2.0 GiB ({modules})", result)
+        self.assertLess(result.index("go-modules: 2.0 GiB"), result.index("go-build: 1.0 GiB"))
+        self.assertIn("npm: cache path unavailable", result)
+        self.assertIn("pip: tool unavailable", result)
+        self.assertIn("cargo-registry: directory unavailable", result)
+
     def test_healthy_disk_skips_cleanup(self):
         with patch.object(guard, "free_bytes", return_value=60 * guard.GIB):
             self.assertEqual(self.recover(Path("/missing/cargo")), "")
@@ -224,7 +252,7 @@ class StorageGuardTest(unittest.TestCase):
             with self.subTest(client=client):
                 command = [sys.executable, str(Path(guard.__file__).resolve()),
                            "--config", str(self.config), "hook", client]
-                for tool in ("storage_status", "scan_storage", "restore_storage"):
+                for tool in ("storage_status", "scan_storage", "scan_caches", "restore_storage"):
                     reply = subprocess.run(command, input=json.dumps({key: prefix + tool}),
                                            text=True, capture_output=True, check=True)
                     self.assertEqual((reply.stdout, reply.stderr), ("", ""))

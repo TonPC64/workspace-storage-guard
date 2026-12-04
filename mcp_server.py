@@ -22,6 +22,7 @@ TOOL_DESCRIPTIONS = {
     "storage_status": "Report workspace free space and thresholds, plus memory and container usage when enabled.",
     "scan_storage": "Report the largest workspace directories, including local paths. "
                     "Set depth to the maximum directory level to report (default 2).",
+    "scan_caches": "Report developer cache disk usage, including local paths, without cleaning caches.",
     "restore_storage": "Clean allowlisted workspace output, then any enabled developer caches and container "
                        "resources while space is low. Set dry_run to true to preview eligible actions and skip "
                        "reasons without deleting files. Set force to true only when the user explicitly requests "
@@ -86,8 +87,8 @@ async def serve(config):
             not set(args) <= {"depth"} or ("depth" in args and (type(depth) is not int or depth < 0))
         ):
             message, error = "scan_storage accepts only a non-negative integer depth.", True
-        elif params.name == "storage_status" and args:
-            message, error = "storage_status does not accept arguments.", True
+        elif params.name in ("storage_status", "scan_caches") and args:
+            message, error = f"{params.name} does not accept arguments.", True
         else:
             try:
                 message, error = await asyncio.to_thread(

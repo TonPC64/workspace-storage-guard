@@ -35,15 +35,28 @@ class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
                 "workspace": str(workspace), "min_free_gib": 1, "target_free_gib": 1,
                 "disposable_paths": [".cache"],
             }))
+            binaries = workspace / "bin"
+            binaries.mkdir()
+            for name in ("git", "du", "lsof", "find", "pgrep"):
+                executable = shutil.which(name)
+                if executable:
+                    (binaries / name).symlink_to(executable)
+            cargo_home = workspace / "cargo"
+            registry = cargo_home / "registry"
+            registry.mkdir(parents=True)
+            (registry / "cached").write_text("fixture")
             server = StdioServerParameters(command=sys.executable, args=[
                 str(Path(__file__).resolve().parents[1] / "mcp_server.py"), "--config", str(config),
-            ], cwd=str(workspace))
+            ], cwd=str(workspace), env={
+                **os.environ, "HOME": str(workspace), "PATH": str(binaries), "CARGO_HOME": str(cargo_home),
+            })
             async with stdio_client(server) as (read, write), ClientSession(read, write, 20) as session:
                 await session.initialize()
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-                self.assertEqual(set(tools), {"storage_status", "scan_storage", "restore_storage"})
+                self.assertEqual(set(tools), {"storage_status", "scan_storage", "scan_caches", "restore_storage"})
                 self.assertTrue(tools["storage_status"].annotations.read_only_hint)
                 self.assertTrue(tools["scan_storage"].annotations.read_only_hint)
+                self.assertTrue(tools["scan_caches"].annotations.read_only_hint)
                 self.assertTrue(tools["restore_storage"].annotations.destructive_hint)
 
                 status = await session.call_tool("storage_status")
@@ -57,6 +70,12 @@ class StorageGuardMCPTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(shallow.is_error)
                 self.assertIn(str(nested.parent), shallow.content[0].text)
                 self.assertNotIn(str(nested), shallow.content[0].text)
+                caches = await session.call_tool("scan_caches")
+                self.assertFalse(caches.is_error, caches.content[0].text)
+                self.assertIn("cargo-registry:", caches.content[0].text)
+                self.assertIn(str(registry), caches.content[0].text)
+                self.assertTrue((registry / "cached").exists())
+                self.assertTrue((await session.call_tool("scan_caches", {"path": "/"})).is_error)
                 for depth in (-1, True, "2", None):
                     self.assertTrue((await session.call_tool("scan_storage", {"depth": depth})).is_error)
                 for args in ({"force": "true"}, {"dry_run": "true"}, {"force": True, "path": "/"}):
