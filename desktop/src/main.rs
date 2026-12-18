@@ -100,6 +100,14 @@ struct TrayState {
     quit_id: MenuId,
 }
 
+struct CleanReport {
+    success: bool,
+    elapsed_secs: f32,
+    free_before_gib: Option<f64>,
+    free_after_gib: Option<f64>,
+    summary_message: String,
+}
+
 struct StorageGuardApp {
     active_tab: Tab,
     dry_run_mode: bool,
@@ -116,6 +124,10 @@ struct StorageGuardApp {
     last_error: Option<String>,
     busy: bool,
     confirm_clean: bool,
+    cleaning_in_progress: bool,
+    cleaning_started_at: Option<std::time::Instant>,
+    clean_free_before_gib: Option<f64>,
+    clean_report: Option<CleanReport>,
     quitting: bool,
     logo_texture: Option<TextureHandle>,
     tray_state: Option<TrayState>,
@@ -330,6 +342,10 @@ impl StorageGuardApp {
             last_error: None,
             busy: false,
             confirm_clean: false,
+            cleaning_in_progress: false,
+            cleaning_started_at: None,
+            clean_free_before_gib: None,
+            clean_report: None,
             quitting: false,
             logo_texture,
             tray_state,
@@ -346,6 +362,15 @@ impl StorageGuardApp {
         }
         self.busy = true;
         self.last_error = None;
+        if matches!(kind, TaskKind::Clean) {
+            self.cleaning_in_progress = true;
+            self.cleaning_started_at = Some(std::time::Instant::now());
+            self.clean_free_before_gib = self
+                .status
+                .as_ref()
+                .map(|s| s.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+            self.clean_report = None;
+        }
         let tx = self.tx.clone();
         let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
 
@@ -430,7 +455,29 @@ impl StorageGuardApp {
                             self.status = Some(resp);
                             self.update_tray();
                         }
-                        TaskKind::DryRun | TaskKind::Clean => {
+                        TaskKind::DryRun => {
+                            self.queue_entries = parse_queue_entries(&resp.message);
+                            self.preview_raw = resp.message.clone();
+                            self.status = Some(resp);
+                            self.update_tray();
+                        }
+                        TaskKind::Clean => {
+                            let elapsed_secs = self
+                                .cleaning_started_at
+                                .take()
+                                .map(|t| t.elapsed().as_secs_f32())
+                                .unwrap_or(0.0);
+                            self.cleaning_in_progress = false;
+                            let report = CleanReport {
+                                success: !resp.error,
+                                elapsed_secs,
+                                free_before_gib: self.clean_free_before_gib.take(),
+                                free_after_gib: Some(
+                                    resp.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                ),
+                                summary_message: resp.message.clone(),
+                            };
+                            self.clean_report = Some(report);
                             self.queue_entries = parse_queue_entries(&resp.message);
                             self.preview_raw = resp.message.clone();
                             self.status = Some(resp);
@@ -466,6 +513,21 @@ impl StorageGuardApp {
                     }
                 }
                 Err(err) => {
+                    if matches!(item.kind, TaskKind::Clean) {
+                        let elapsed_secs = self
+                            .cleaning_started_at
+                            .take()
+                            .map(|t| t.elapsed().as_secs_f32())
+                            .unwrap_or(0.0);
+                        self.cleaning_in_progress = false;
+                        self.clean_report = Some(CleanReport {
+                            success: false,
+                            elapsed_secs,
+                            free_before_gib: self.clean_free_before_gib.take(),
+                            free_after_gib: None,
+                            summary_message: err.clone(),
+                        });
+                    }
                     self.last_error = Some(err);
                 }
             }
@@ -1217,6 +1279,7 @@ impl eframe::App for StorageGuardApp {
         // Confirmation Modal
         if self.confirm_clean {
             egui::Window::new("CONFIRM RESTORE STORAGE")
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
                 .frame(
@@ -1243,6 +1306,143 @@ impl eframe::App for StorageGuardApp {
                         }
                     });
                 });
+        }
+
+        // Blocking Progress Modal during Restore Storage
+        if self.cleaning_in_progress {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("restore_progress_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _resp) =
+                        ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_black_alpha(125));
+                });
+
+            let elapsed = self
+                .cleaning_started_at
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            egui::Window::new("RESTORING STORAGE...")
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([440.0, 170.0])
+                .collapsible(false)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(2.5_f32, INK_PRIMARY))
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("Zapping eligible junk... ({elapsed:.1}s)"))
+                                .strong()
+                                .size(15.0),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    let pulse = ((elapsed * 1.4) % 1.0) as f32;
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(400.0, 18.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar_rect, 2.0, BG_CANVAS);
+                    let seg_w = bar_rect.width() * 0.35;
+                    let start_x = bar_rect.left() + (bar_rect.width() - seg_w) * pulse;
+                    let fill_rect = egui::Rect::from_min_max(
+                        egui::pos2(start_x, bar_rect.top()),
+                        egui::pos2(start_x + seg_w, bar_rect.bottom()),
+                    );
+                    ui.painter().rect_filled(fill_rect, 2.0, BRAND_RED);
+                    ui.painter().rect_stroke(
+                        bar_rect,
+                        2.0,
+                        Stroke::new(2.0_f32, INK_PRIMARY),
+                        egui::StrokeKind::Outside,
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Checking Git state, lsof open handles, and active builds.\nUI controls are locked until cleanup finishes.")
+                            .size(12.0),
+                    );
+                });
+        }
+
+        // Report Modal after Restore Storage completes
+        if !self.cleaning_in_progress && self.clean_report.is_some() {
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("restore_report_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _resp) =
+                        ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_black_alpha(125));
+                });
+
+            let mut close_report = false;
+            if let Some(report) = &self.clean_report {
+                let title = if report.success {
+                    "STORAGE RESTORE REPORT"
+                } else {
+                    "STORAGE RESTORE REPORT (ERROR)"
+                };
+                egui::Window::new(title)
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .fixed_size([560.0, 360.0])
+                    .collapsible(false)
+                    .resizable(false)
+                    .frame(
+                        Frame::new()
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(2.5_f32, INK_PRIMARY))
+                            .inner_margin(Margin::same(18)),
+                    )
+                    .show(ctx, |ui| {
+                        let status_color = if report.success { STATUS_SAFE } else { BRAND_RED };
+                        let headline = match (report.free_before_gib, report.free_after_gib) {
+                            (Some(before), Some(after)) => {
+                                let delta = (after - before).max(0.0);
+                                format!(
+                                    "Completed in {:.1}s  •  Free: {:.1} GiB -> {:.1} GiB (+{:.1} GiB)",
+                                    report.elapsed_secs, before, after, delta
+                                )
+                            }
+                            _ => format!("Completed in {:.1}s", report.elapsed_secs),
+                        };
+                        ui.label(RichText::new(headline).strong().size(14.0).color(status_color));
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("restore_report_scroll")
+                            .max_height(230.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut report.summary_message.clone())
+                                        .font(FontId::monospace(11.0))
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if comic_button(ui, "CLOSE REPORT", BRAND_BLUE, Color32::WHITE, true)
+                                .clicked()
+                            {
+                                close_report = true;
+                            }
+                        });
+                    });
+            }
+            if close_report {
+                self.clean_report = None;
+            }
         }
 
         // Main Panel
