@@ -148,7 +148,7 @@ fn make_tray_icon() -> Result<Icon, String> {
 }
 
 fn make_window_icon() -> Option<egui::IconData> {
-    let (rgba, width, height) = load_icon_rgba(128)?;
+    let (rgba, width, height) = load_icon_rgba(256)?;
     Some(egui::IconData {
         rgba,
         width,
@@ -1900,14 +1900,8 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 700.0])
         .with_min_inner_size([860.0, 540.0]);
-    let running_in_bundle = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.contains(".app/Contents/MacOS/")))
-        .unwrap_or(false);
-    if !running_in_bundle {
-        if let Some(icon) = make_window_icon() {
-            viewport = viewport.with_icon(std::sync::Arc::new(icon));
-        }
+    if let Some(icon) = make_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
     let options = eframe::NativeOptions {
         viewport,
