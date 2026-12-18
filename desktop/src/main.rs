@@ -156,6 +156,32 @@ fn make_window_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn set_macos_dock_visible(visible: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        if visible {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        } else {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_macos_dock_visible(_visible: bool) {}
+
+fn show_desktop_window(ctx: &egui::Context) {
+    set_macos_dock_visible(true);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
 fn build_tray() -> Option<TrayState> {
     let menu = Menu::new();
     let open_item = MenuItem::new("Open Window", true, None);
@@ -567,26 +593,22 @@ impl StorageGuardApp {
         }
         match action {
             Some("open") => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                show_desktop_window(ctx);
             }
             Some("refresh") if !self.cleaning_in_progress => {
                 self.run_command(TaskKind::Status, &["status"]);
             }
             Some("dry_run") if !self.cleaning_in_progress => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                show_desktop_window(ctx);
                 self.active_tab = Tab::Dashboard;
                 self.run_command(TaskKind::DryRun, &["guard", "--dry-run"]);
             }
             Some("clean") if !self.cleaning_in_progress => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                show_desktop_window(ctx);
                 self.confirm_clean = true;
             }
             Some("updates") if !self.cleaning_in_progress => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                show_desktop_window(ctx);
                 self.run_update_check();
             }
             Some("quit") => {
@@ -1165,6 +1187,7 @@ impl eframe::App for StorageGuardApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            set_macos_dock_visible(false);
         }
 
         if self.busy {
