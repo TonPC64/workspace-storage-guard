@@ -131,6 +131,7 @@ struct StorageGuardApp {
     quitting: bool,
     logo_texture: Option<TextureHandle>,
     tray_state: Option<TrayState>,
+    tray_rx: Receiver<MenuEvent>,
     tx: Sender<TaskResult>,
     rx: Receiver<TaskResult>,
 }
@@ -325,7 +326,17 @@ impl StorageGuardApp {
         });
 
         let (tx, rx) = mpsc::channel();
+        let (tray_tx, tray_rx) = mpsc::channel();
         let tray_state = build_tray();
+        if tray_state.is_some() {
+            let tray_ctx = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                while let Ok(event) = MenuEvent::receiver().recv() {
+                    let _ = tray_tx.send(event);
+                    tray_ctx.request_repaint();
+                }
+            });
+        }
         let mut app = Self {
             active_tab: Tab::Dashboard,
             dry_run_mode: true,
@@ -349,6 +360,7 @@ impl StorageGuardApp {
             quitting: false,
             logo_texture,
             tray_state,
+            tray_rx,
             tx,
             rx,
         };
@@ -537,7 +549,7 @@ impl StorageGuardApp {
     fn poll_tray_events(&mut self, ctx: &egui::Context) {
         let mut action = None;
         if let Some(tray_state) = &self.tray_state {
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
+            while let Ok(event) = self.tray_rx.try_recv() {
                 if event.id == tray_state.open_id {
                     action = Some("open");
                 } else if event.id == tray_state.refresh_id {
@@ -558,27 +570,28 @@ impl StorageGuardApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            Some("refresh") => {
+            Some("refresh") if !self.cleaning_in_progress => {
                 self.run_command(TaskKind::Status, &["status"]);
             }
-            Some("dry_run") => {
+            Some("dry_run") if !self.cleaning_in_progress => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 self.active_tab = Tab::Dashboard;
                 self.run_command(TaskKind::DryRun, &["guard", "--dry-run"]);
             }
-            Some("clean") => {
+            Some("clean") if !self.cleaning_in_progress => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 self.confirm_clean = true;
             }
-            Some("updates") => {
+            Some("updates") if !self.cleaning_in_progress => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 self.run_update_check();
             }
             Some("quit") => {
                 self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             _ => {}
