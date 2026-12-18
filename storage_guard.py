@@ -424,21 +424,27 @@ def discover_git_repos(workspace, deadline, max_depth=4):
 def scan_repo_ignored_summary(workspace, deadline):
     if not workspace.is_dir() or shutil.which("git") is None:
         return []
-    repos = []
-    for repo in discover_git_repos(workspace, deadline):
+    discovered = discover_git_repos(workspace, deadline)
+    if not discovered:
+        return []
+
+    def inspect_repo(repo):
         if time.monotonic() >= deadline:
-            break
+            return None
         total = 0
         details = []
         for name in IGNORED_BUILD_DIRS:
             candidate = repo / name
             if not candidate.is_dir() or candidate.is_symlink():
                 continue
-            ignored = subprocess.run(
-                ["git", "-C", str(repo), "check-ignore", "-q", "--", name],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=min(2, max(0.1, deadline - time.monotonic())),
-            )
+            try:
+                ignored = subprocess.run(
+                    ["git", "-C", str(repo), "check-ignore", "-q", "--", name],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=min(2, max(0.1, deadline - time.monotonic())),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
             if ignored.returncode != 0:
                 continue
             size = directory_bytes(candidate, deadline)
@@ -446,7 +452,11 @@ def scan_repo_ignored_summary(workspace, deadline):
                 total += size
                 details.append(f"{name} {format_bytes(size)}")
         if total > 0:
-            repos.append((total, str(repo.relative_to(workspace)), ", ".join(details)))
+            return total, str(repo.relative_to(workspace)), ", ".join(details)
+        return None
+
+    with ThreadPoolExecutor(max_workers=min(6, len(discovered))) as executor:
+        repos = [item for item in executor.map(inspect_repo, discovered) if item is not None]
     if not repos:
         return []
     lines = ["", "Git repositories with ignored build/dependency output:"]
@@ -695,38 +705,40 @@ def scan_caches(deadline):
         sim_caches = home / "Library/Developer/CoreSimulator/Caches"
         if sim_caches.is_dir():
             paths["xcode-simulator-caches"] = sim_caches
-    for name, command in CACHE_SCAN_COMMANDS.items():
+    scan_env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")
+
+    def resolve_cache_cmd(item):
+        name, command = item
         executable = shutil.which(command[0])
         if not executable:
-            unavailable.append(f"{name}: tool unavailable")
-            continue
+            return name, None, f"{name}: tool unavailable"
         try:
-            output = run_local([executable, *command[1:]], deadline, cwd=home,
-                               env=dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1")).strip()
+            output = run_local([executable, *command[1:]], deadline, cwd=home, env=scan_env).strip()
             path = Path(output)
             if not output or not path.is_absolute():
                 raise ValueError("invalid cache path")
-            paths[name] = path
+            return name, path, None
         except (GuardError, OSError, ValueError, subprocess.SubprocessError):
-            unavailable.append(f"{name}: cache path unavailable")
-    for name, path in paths.items():
+            return name, None, f"{name}: cache path unavailable"
+
+    def measure_single_path(item):
+        name, path = item
         try:
             if not path.is_absolute():
                 raise ValueError("relative cache path")
             if not path.is_dir():
-                unavailable.append(f"{name}: directory unavailable")
-                continue
+                return None, f"{name}: directory unavailable"
             size = directory_bytes(path.resolve(), deadline)
             if size is None:
-                unavailable.append(f"{name}: size unavailable")
-            else:
-                sizes.append((size, name, path))
+                return None, f"{name}: size unavailable"
+            return (size, name, path), None
         except (GuardError, OSError, RuntimeError, ValueError):
-            unavailable.append(f"{name}: size unavailable")
-    for name in (*DIRECTORY_CACHES, *AI_DESKTOP_CACHES):
+            return None, f"{name}: size unavailable"
+
+    def measure_dir_group(name):
         existing = [path for path in directory_cache_paths(name, home) if path.is_dir()]
         if not existing:
-            continue
+            return None
         total = 0
         measured = False
         for path in existing:
@@ -738,32 +750,64 @@ def scan_caches(deadline):
             except (GuardError, OSError, RuntimeError):
                 pass
         if measured:
-            sizes.append((total, name, ", ".join(str(p) for p in existing)))
-    if sys.platform == "darwin":
-        runtimes, _ = list_removable_simulator_runtimes(deadline)
-        if runtimes:
-            total_runtime_bytes = sum(size for _, _, size in runtimes)
-            summary = ", ".join(title for _, title, _ in runtimes)
-            sizes.append((total_runtime_bytes, "xcode-unused-runtimes", summary))
+            return total, name, ", ".join(str(p) for p in existing)
+        return None
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        runtime_future = (
+            executor.submit(list_removable_simulator_runtimes, deadline)
+            if sys.platform == "darwin" else None
+        )
+        for name, path, error in executor.map(resolve_cache_cmd, CACHE_SCAN_COMMANDS.items()):
+            if error:
+                unavailable.append(error)
+            else:
+                paths[name] = path
+        path_futures = list(executor.map(measure_single_path, paths.items()))
+        group_futures = list(executor.map(measure_dir_group, (*DIRECTORY_CACHES, *AI_DESKTOP_CACHES)))
+        if runtime_future is not None:
+            runtimes, _ = runtime_future.result()
+            if runtimes:
+                total_runtime_bytes = sum(size for _, _, size in runtimes)
+                summary = ", ".join(title for _, title, _ in runtimes)
+                sizes.append((total_runtime_bytes, "xcode-unused-runtimes", summary))
+
+    for measured_item, error in path_futures:
+        if error:
+            unavailable.append(error)
+        elif measured_item is not None:
+            sizes.append(measured_item)
+    for group_item in group_futures:
+        if group_item is not None:
+            sizes.append(group_item)
+
     lines = ["Developer cache disk usage (sizes are not necessarily reclaimable):"]
     lines.extend(f"- {name}: {format_bytes(size)} ({path})" for size, name, path in sorted(sizes, reverse=True))
     lines.extend(f"- {item}" for item in unavailable)
     return "\n".join(lines)
 
 
-def check_active_work(name, deadline):
+def ps_command_snapshot(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GuardError("cleanup reached its time limit.")
+    result = subprocess.run(["ps", "-axo", "command="], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, check=True, timeout=min(5, remaining))
+    return result.stdout.splitlines()
+
+
+def check_active_work(name, deadline, ps_snapshot=None):
     pattern = ACTIVE_WORK.get(name)
     if not pattern:
         return
-    try:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise GuardError(f"Could not check active work for {name}: cleanup reached its time limit.")
-        result = subprocess.run(["ps", "-axo", "command="], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, check=True, timeout=min(5, remaining))
-    except (OSError, subprocess.SubprocessError) as error:
-        raise GuardError(f"Could not check active work for {name}: {error}") from error
-    if any(re.match(pattern, line.strip()) for line in result.stdout.splitlines()):
+    if ps_snapshot is None:
+        try:
+            ps_snapshot = ps_command_snapshot(deadline)
+        except (GuardError, OSError, subprocess.SubprocessError) as error:
+            raise GuardError(f"Could not check active work for {name}: {error}") from error
+    elif isinstance(ps_snapshot, Exception):
+        raise GuardError(f"Could not check active work for {name}: {ps_snapshot}") from ps_snapshot
+    if any(re.match(pattern, line.strip()) for line in ps_snapshot):
         raise GuardError(f"Active {name} work is running. Retry when it finishes.")
 
 
@@ -846,8 +890,8 @@ def inspect_simulator_caches(filesystem, deadline):
     return directory, None
 
 
-def inspect_directory_cache(name, filesystem, deadline):
-    check_active_work(name, deadline)
+def inspect_directory_cache(name, filesystem, deadline, ps_snapshot=None):
+    check_active_work(name, deadline, ps_snapshot=ps_snapshot)
     existing = []
     for path in directory_cache_paths(name):
         if path.is_symlink() or (path.exists() and path.resolve() != path):
@@ -927,14 +971,14 @@ def clean_cache(name, filesystem, deadline):
     return True
 
 
-def preview_cache(name, filesystem, deadline):
+def preview_cache(name, filesystem, deadline, ps_snapshot=None):
     if name in CACHE_COMMANDS:
         tool, *args = CACHE_COMMANDS[name]
         executable = shutil.which(tool)
         if not executable:
             return f"Skipped cache {name}: {tool} is unavailable."
         try:
-            check_active_work(name, deadline)
+            check_active_work(name, deadline, ps_snapshot=ps_snapshot)
         except GuardError as error:
             return f"Skipped cache {name}: {error}"
         if name == "xcode-unavailable-simulators":
@@ -999,7 +1043,7 @@ def preview_cache(name, filesystem, deadline):
 
     if name in (*DIRECTORY_CACHES, *AI_DESKTOP_CACHES):
         try:
-            directories, reason = inspect_directory_cache(name, filesystem, deadline)
+            directories, reason = inspect_directory_cache(name, filesystem, deadline, ps_snapshot=ps_snapshot)
         except (GuardError, OSError, subprocess.SubprocessError) as error:
             details = getattr(error, "stderr", None) or str(error)
             return f"Skipped cache {name}: {details.strip()[-400:]}"
@@ -1516,11 +1560,20 @@ def preview_recovery(workspace, before, minimum, target, projects, cargo, genera
         if before >= target:
             items.append(f"- Skipped caches ({', '.join(caches)}): free space meets the {target // GIB} GiB target.")
         else:
-            for name in caches:
+            try:
+                ps_snapshot = ps_command_snapshot(deadline)
+            except (GuardError, OSError, subprocess.SubprocessError) as error:
+                ps_snapshot = error
+            with ThreadPoolExecutor(max_workers=min(6, len(caches))) as executor:
+                cache_results = list(executor.map(
+                    lambda name: preview_cache(name, filesystem, deadline, ps_snapshot=ps_snapshot),
+                    caches,
+                ))
+            for result in cache_results:
                 if time.monotonic() >= deadline:
                     items.append("- Cleanup preview reached its time limit.")
                     break
-                items.append(f"- {preview_cache(name, filesystem, deadline)}")
+                items.append(f"- {result}")
 
     containers = settings.get("containers", {})
     if containers.get("enabled"):
