@@ -1,7 +1,7 @@
 # Workspace Storage Guard
 
 - `storage_guard.py` owns scanning, cleanup, and the CLI used by agent hooks and the macOS LaunchAgent.
-- `mcp_server.py` exposes `storage_status`, `scan_storage`, and `restore_storage` over stdio and delegates to the CLI. Checkout-based MCP registrations, hooks, and the LaunchAgent use absolute script paths. Update those callers if you move either entry point.
+- `mcp_server.py` exposes `storage_status`, `scan_storage`, `scan_caches`, and `restore_storage` over stdio and delegates to the CLI. Checkout-based MCP registrations, hooks, and the LaunchAgent use absolute script paths. Update those callers if you move either entry point.
 - Keep setup and usage instructions in `docs/`, generic config and LaunchAgent templates in `examples/`, and tests in `tests/`.
 
 ## Verify changes

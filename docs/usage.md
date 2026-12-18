@@ -108,12 +108,17 @@ Before cleaning Go, uv, npm, or pnpm caches, the guard checks process command li
 | Name | Action |
 | --- | --- |
 | `go-build` | Run `go clean -cache`. |
+| `go-modules` | Run `go clean -modcache` when `GOMODCACHE` is a `pkg/mod` directory under `$HOME`. |
 | `npm` | Run `npm cache clean --force`. |
 | `pnpm-store` | Run `pnpm store prune` to remove unreferenced packages. |
 | `pip` | Run `pip3 cache purge`. |
 | `uv` | Run `uv cache clean` on the configured uv cache. |
 | `homebrew` | Run `brew cleanup -s --prune=7`. Homebrew can also remove old installed versions. |
+| `playwright` | Clear `ms-playwright` and `ms-playwright-mcp` in the user cache directory when Playwright is idle. |
+| `golangci-lint` | Clear `golangci-lint` in the user cache directory when `golangci-lint` is idle. |
+| `goimports` | Clear `goimports` in the user cache directory. |
 | `xcode-derived-data` | Clear the standard `~/Library/Developer/Xcode/DerivedData` cache on the workspace volume after Xcode and Swift builds exit and its contents have gone 24 hours without changes. |
+| `xcode-simulator-caches` | Clear `~/Library/Developer/CoreSimulator/Caches` on the workspace volume after Xcode and Simulator exit. |
 | `xcode-unavailable-simulators` | Run `xcrun simctl delete unavailable` to delete unavailable simulator devices and their data. Enable this separately from DerivedData cleanup. |
 
 Add `"uv"` to your `cache_cleanup` array to enable it. The guard requires a valid cache tag and skips this action when it is running from the uv cache it would clear. Clearing a cache can interrupt other running `uvx` tools or break environments installed with uv's `symlink` link mode. For scheduled cleanup, use a persistent guard installation and give long-running `uvx` servers a separate cache with `uvx --cache-dir /path/to/server-cache ...`. [uv cache documentation](https://docs.astral.sh/uv/concepts/cache/)
@@ -122,7 +127,7 @@ Add `"uv"` to your `cache_cleanup` array to enable it. The guard requires a vali
 
 Set `"containers": {"enabled": true, "runtime": "docker"}` to use the active local Docker context, or set `"runtime": "podman"` to use native Podman. Docker contexts must point to a Unix socket. The guard skips remote connections and environment overrides such as `DOCKER_HOST`, `CONTAINER_HOST`, and `CONTAINER_CONNECTION` for the respective engines. On macOS, Podman requires exactly one running local machine. On Linux, it uses the local Podman store.
 
-After workspace and cache cleanup, the guard prunes dangling images and, on Docker-compatible engines, unused build cache. With `containers.prune_stopped`, it also prunes stopped containers created more than 24 hours ago, discarding their writable layers. Named and anonymous volumes are preserved.
+After workspace and cache cleanup, the guard prunes dangling images and, on Docker-compatible engines, unused build cache. With `containers.prune_stopped`, it also prunes stopped containers created more than 24 hours ago, discarding their writable layers. With `containers.prune_test_images`, it also removes `pre-commit-integration-*-test` images older than 24 hours. Named and anonymous volumes are preserved.
 
 | Runtime | Status and host disk reclamation |
 | --- | --- |
