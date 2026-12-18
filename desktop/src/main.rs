@@ -457,18 +457,54 @@ impl StorageGuardApp {
     }
 }
 
-fn invoke_core(subcommand_args: &[String]) -> Result<GuardResponse, String> {
-    let mut cmd = if let Ok(custom) = std::env::var("WSG_BIN") {
-        Command::new(custom)
-    } else if PathBuf::from("../.venv/bin/python").is_file()
+fn find_executable(name: &str, extra_candidates: &[PathBuf]) -> PathBuf {
+    for candidate in extra_candidates {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn resolve_storage_guard_bin() -> (PathBuf, Vec<&'static str>) {
+    if let Ok(custom) = std::env::var("WSG_BIN") {
+        return (PathBuf::from(custom), vec![]);
+    }
+    if PathBuf::from("../.venv/bin/python").is_file()
         && PathBuf::from("../storage_guard.py").is_file()
     {
-        let mut c = Command::new("../.venv/bin/python");
-        c.arg("../storage_guard.py");
-        c
-    } else {
-        Command::new("storage-guard")
-    };
+        return (PathBuf::from("../.venv/bin/python"), vec!["../storage_guard.py"]);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let bin = find_executable(
+        "storage-guard",
+        &[
+            PathBuf::from(&home).join(".local/bin/storage-guard"),
+            PathBuf::from("/opt/homebrew/bin/storage-guard"),
+            PathBuf::from("/usr/local/bin/storage-guard"),
+        ],
+    );
+    (bin, vec![])
+}
+
+fn resolve_uv_bin() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    find_executable(
+        "uv",
+        &[
+            PathBuf::from(&home).join(".local/bin/uv"),
+            PathBuf::from("/opt/homebrew/bin/uv"),
+            PathBuf::from("/usr/local/bin/uv"),
+        ],
+    )
+}
+
+fn invoke_core(subcommand_args: &[String]) -> Result<GuardResponse, String> {
+    let (bin, prefix_args) = resolve_storage_guard_bin();
+    let mut cmd = Command::new(&bin);
+    for arg in prefix_args {
+        cmd.arg(arg);
+    }
 
     cmd.arg("--json");
     for arg in subcommand_args {
@@ -485,19 +521,23 @@ fn invoke_core(subcommand_args: &[String]) -> Result<GuardResponse, String> {
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "Core exited with {}: {}",
-        output.status,
-        if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        }
-    ))
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if detail.contains("unrecognized arguments: --json") {
+        return Err(
+            "Installed storage-guard CLI is older than v0.5.10 (missing --json). \
+             Use tray menu -> Check for Updates... to upgrade the CLI."
+                .into(),
+        );
+    }
+    Err(format!("Core exited with {}: {}", output.status, detail))
 }
 
 fn installed_cli_version() -> Option<String> {
-    let out = Command::new("uv").args(["tool", "list"]).output().ok()?;
+    let out = Command::new(resolve_uv_bin()).args(["tool", "list"]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("workspace-storage-guard v") {
@@ -623,7 +663,7 @@ fn check_all_updates() -> Result<GuardResponse, String> {
 
 fn ota_update_cli(version: &str) -> Result<GuardResponse, String> {
     let spec = format!("workspace-storage-guard=={version}");
-    let out = Command::new("uv")
+    let out = Command::new(resolve_uv_bin())
         .args([
             "tool",
             "install",
