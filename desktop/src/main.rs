@@ -827,6 +827,8 @@ fn check_all_updates() -> Result<GuardResponse, String> {
             "-fsSL",
             "--max-time",
             "8",
+            "-A",
+            "workspace-storage-guard-desktop",
             "-H",
             "Accept: application/vnd.github+json",
             "https://api.github.com/repos/TonPC64/workspace-storage-guard/releases/latest",
@@ -845,6 +847,46 @@ fn check_all_updates() -> Result<GuardResponse, String> {
                             desktop_asset_url = asset["browser_download_url"].as_str().map(|s| s.to_string());
                             break;
                         }
+                    }
+                }
+            }
+        }
+    }
+    if desktop_latest_tag.is_none() {
+        if let Ok(redir) = Command::new("curl")
+            .args([
+                "-fsSLI",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{url_effective}",
+                "--max-time",
+                "8",
+                "-A",
+                "workspace-storage-guard-desktop",
+                "https://github.com/TonPC64/workspace-storage-guard/releases/latest",
+            ])
+            .output()
+        {
+            if redir.status.success() {
+                let effective = String::from_utf8_lossy(&redir.stdout);
+                if let Some((_, tag)) = effective.trim().rsplit_once("/tag/") {
+                    if !tag.is_empty() {
+                        let tag = tag.to_string();
+                        if let Some(wanted) = desktop_asset_name() {
+                            let candidate = format!(
+                                "https://github.com/TonPC64/workspace-storage-guard/releases/download/{tag}/{wanted}"
+                            );
+                            if Command::new("curl")
+                                .args(["-fsSLI", "--max-time", "8", &candidate])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                            {
+                                desktop_asset_url = Some(candidate);
+                            }
+                        }
+                        desktop_latest_tag = Some(tag);
                     }
                 }
             }
