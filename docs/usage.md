@@ -18,11 +18,13 @@ flowchart TD
     B -- No --> C[No normal cleanup]
     B -- Yes --> D[Clean eligible Cargo debug outputs]
     D --> E[Clean eligible disposable workspace paths]
-    E --> F[Clean enabled developer caches]
+    E --> W[Clean enabled stale Git worktrees]
+    W --> F[Clean enabled developer caches]
     F --> G[Clean enabled container resources]
     G --> H[Report outcome]
     D -.-> |Target reached| H
     E -.-> |Target reached| H
+    W -.-> |Target reached| H
     F -.-> |Target reached| H
 ```
 
@@ -49,7 +51,10 @@ The tool reports up to 20 directories, ranked by disk usage, at most two levels 
 ```sh
 storage-guard scan
 storage-guard scan --depth 3
+storage-guard suggest
 ```
+
+Run `storage-guard suggest` to print ready-to-paste `cargo_projects` and `disposable_paths` candidates discovered in nested Git repositories that are not yet in your config.
 
 In a terminal, the CLI shows elapsed time while the scan runs. It does not estimate percentage complete or time remaining.
 
@@ -57,7 +62,7 @@ In a terminal, the CLI shows elapsed time while the scan runs. It does not estim
 
 > Call `scan_caches` on `workspace-storage-guard` and report developer cache disk usage.
 
-The scan reports Go build and module caches, npm, pnpm, pip, uv and Homebrew caches, Cargo registry and Git caches, and Xcode DerivedData on macOS. It does not require cache cleanup to be enabled and does not delete anything. Missing tools, inaccessible directories, and timed-out measurements are reported as unavailable. Sizes may overlap and are not necessarily reclaimable. Local paths are included in the output and may be sent to your agent's model provider.
+The scan reports Go build and module caches, npm, pnpm, pip, uv and Homebrew caches, Cargo registry and Git caches, Playwright/`golangci-lint`/`goimports` caches, Codex and Claude desktop caches & storage (`$CODEX_HOME`, `$CLAUDE_CONFIG_DIR/projects`), and on macOS Xcode `DerivedData`, simulator caches, and removable unused simulator runtimes. It does not require cache cleanup to be enabled and does not delete anything. Missing tools, inaccessible directories, and timed-out measurements are reported as unavailable. Sizes may overlap and are not necessarily reclaimable. Local paths are included in the output and may be sent to your agent's model provider.
 
 ```sh
 storage-guard scan-caches
@@ -117,8 +122,11 @@ Before cleaning Go, uv, npm, or pnpm caches, the guard checks process command li
 | `playwright` | Clear `ms-playwright` and `ms-playwright-mcp` in the user cache directory when Playwright is idle. |
 | `golangci-lint` | Clear `golangci-lint` in the user cache directory when `golangci-lint` is idle. |
 | `goimports` | Clear `goimports` in the user cache directory. |
+| `codex-desktop` | Clear Codex desktop Chromium caches (`Cache`, `Code Cache`, `GPUCache`, `DawnGraphiteCache`) on macOS when ChatGPT/Codex are idle. |
+| `claude-desktop` | Clear Claude desktop Chromium caches (`Cache`, `Code Cache`, `GPUCache`, `DawnGraphiteCache`) when Claude is idle. |
 | `xcode-derived-data` | Clear the standard `~/Library/Developer/Xcode/DerivedData` cache on the workspace volume after Xcode and Swift builds exit and its contents have gone 24 hours without changes. |
 | `xcode-simulator-caches` | Clear `~/Library/Developer/CoreSimulator/Caches` on the workspace volume after Xcode and Simulator exit. |
+| `xcode-unused-runtimes` | Remove Xcode simulator runtime images marked deletable with zero attached devices after running `xcrun simctl runtime delete --dry-run` and confirming Xcode/Simulator are idle. |
 | `xcode-unavailable-simulators` | Run `xcrun simctl delete unavailable` to delete unavailable simulator devices and their data. Enable this separately from DerivedData cleanup. |
 
 Add `"uv"` to your `cache_cleanup` array to enable it. The guard requires a valid cache tag and skips this action when it is running from the uv cache it would clear. Clearing a cache can interrupt other running `uvx` tools or break environments installed with uv's `symlink` link mode. For scheduled cleanup, use a persistent guard installation and give long-running `uvx` servers a separate cache with `uvx --cache-dir /path/to/server-cache ...`. [uv cache documentation](https://docs.astral.sh/uv/concepts/cache/)

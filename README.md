@@ -1,58 +1,71 @@
 # Workspace Storage Guard
 
-Workspace Storage Guard is a local MCP server and command-line tool for software developers on macOS and Linux. It reports free space, ranks workspace directories by size, and reclaims allowlisted build output such as Cargo debug artifacts, Next.js caches, and `node_modules`. Optional cleanup covers developer caches and unused container resources on Rancher Desktop, Colima, Docker Desktop, Podman, and Kiri.
+**Stop losing builds, Docker VMs, and AI coding sessions to "No space left on device."**
 
-## How it helps
+Workspace Storage Guard is a local MCP server, CLI, and agent-hook guard for macOS and Linux that watches your disk, finds what is silently eating your SSD, and safely reclaims **10–50+ GiB** of rebuildable artifacts—**without interrupting active builds, dirty Git work, or running containers.**
 
-- **See what's taking space.** Check free space on your workspace volume and find large directories from your agent or terminal.
-- **Reclaim space for development.** Clean configured, eligible build outputs when space runs low. You can also opt in to developer cache and container cleanup.
-- **Keep an eye on storage.** Configure agent hooks or a macOS LaunchAgent to check in the background and optionally notify you.
-- **Choose the cleanup scope.** Workspace cleanup uses your local allowlists and checks whether paths are safe to clean. Generated files may need to be rebuilt afterward.
+- **Built for AI-assisted coding:** Works out of the box with **Claude Code**, **Codex**, **GitHub Copilot CLI**, and **Hermes Agent** over MCP and pre-tool hooks.
+- **Zero-guesswork safety:** Checks `git`, `lsof`, `pgrep`, symlinks, filesystem boundaries, and 24-hour idle windows before touching a single file—and lets you preview every decision with `--dry-run`.
+- **Clears what actually piles up:** Reclaims Cargo `target/debug`, `node_modules`, `.next`, `.build`, Go build/module caches, `uv`/`pip`/`npm`/`pnpm`/Homebrew/Playwright/linter caches, Codex & Claude desktop caches, stale AI Git worktrees, Xcode `DerivedData`/simulators/unused runtimes, and Docker/Podman/Kiri/Rancher/Colima bloat.
+
+## Why developers use it
+
+| Pain point | How Workspace Storage Guard solves it |
+| :--- | :--- |
+| **"My SSD is full again and I don't know why"** | `scan_storage` ranks your biggest folders, surfaces nested Git repos with ignored build bloat, and lists stale AI worktrees. `scan_caches` audits 15+ developer & AI caches in one shot. |
+| **"Cleaners broke my running build or deleted uncommitted work"** | Every cleaner checks active processes (`cargo`, `go`, `uv`, `npm`, `pnpm`, `playwright`, `docker`, `Xcode`, `Codex`, `Claude`), `lsof` open working directories, and Git tracked/dirty state. |
+| **"My coding agent keeps downloading until disk hits 0 B"** | Advisory and enforcing hooks warn your agent early, trigger detached background cleanup below `min_free_gib`, and stop cleanly once `target_free_gib` is reached. |
+| **"Docker / Rancher / Colima / Kiri never gives disk back"** | Prunes dangling images, build cache, stale test images, and old stopped containers—then runs VM `fstrim` or `kiri storage reclaim` to return space to macOS. |
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Agent via MCP<br/>or terminal] --> B[Check or scan storage]
+    A[Agent via MCP,<br/>CLI, or Hook] --> B[Scan workspace,<br/>repos, worktrees & caches]
     A --> C[Request cleanup]
-    D[Configured hooks<br/>or LaunchAgent] --> C
-    C --> E{Free space below<br/>the minimum?}
-    E -- Yes --> F[Clean eligible<br/>allowlisted output]
-    F --> G[Optionally clean caches<br/>and container resources]
-    G --> H[Aim for the<br/>free-space target]
-    E -- No --> I[No normal cleanup needed]
+    D[Agent Hooks or<br/>macOS LaunchAgent] --> C
+    C --> E{Free space below<br/>min_free_gib?}
+    E -- Yes --> F[Clean eligible Cargo &<br/>disposable paths]
+    F --> G[Optionally clean worktrees,<br/>caches & containers]
+    G --> H[Stop at target_free_gib]
+    E -- No --> I[All clear — nothing deleted]
 ```
 
-The minimum triggers normal cleanup, and the target controls when it stops trying new candidates. Cleanup can finish below the target if there is nothing else eligible or it runs out of time. Forced cleanup can process eligible workspace output regardless of free space. [See the cleanup flow](docs/usage.md#how-cleanup-works)
+The minimum (`min_free_gib`) triggers normal cleanup, and the target (`target_free_gib`) stops it as soon as enough space is recovered. Use `--dry-run` to preview every action and skip reason, or `--force` to clean all eligible workspace outputs regardless of free space. [See the cleanup flow](docs/usage.md#how-cleanup-works)
 
-## Install from PyPI
+## 30-second quick start
 
-Install uv and create your local config. Then run the published MCP server with `uvx` in Hermes Agent, Claude Code, GitHub Copilot CLI, or Codex. [Setup guide](docs/setup.md)
-
-For example, register it in Codex using the package from PyPI.
+Install `uv`, create your local config, and register the MCP server in **Codex**, **Claude Code**, **GitHub Copilot CLI**, or **Hermes Agent**. [Full setup guide](docs/setup.md)
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
 	--default-index https://pypi.org/simple workspace-storage-guard@0.5.7
 ```
 
-Start a fresh agent session and ask it to call `storage_status`.
+Start a fresh agent session and ask:
+> *"Call `storage_status` and `scan_caches` on `workspace-storage-guard`."*
 
-For terminal commands, hooks, or the macOS LaunchAgent, install a persistent copy with `uv tool install`. [Install the CLI](docs/setup.md#install-the-cli-with-uv)
+For terminal commands (`storage-guard status`, `storage-guard scan`, `storage-guard suggest`), agent hooks, or the 5-minute macOS LaunchAgent, install the persistent CLI:
 
-## Check and reclaim space
+```sh
+uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.7'
+storage-guard suggest   # auto-discover cargo_projects & disposable_paths for your config
+```
 
-- `storage_status` reports free space and cleanup thresholds, with optional memory and container usage.
-- `scan_storage` ranks the largest directories in your workspace.
-- `scan_caches` reports disk usage of known developer caches, including outside the workspace.
-- `restore_storage` starts configured cleanup when free space drops below your minimum and lists what it cleaned or skipped. Pass `{"dry_run": true}` to preview eligible targets and skip reasons without deleting files, or `{"force": true}` to clean every eligible workspace output regardless of free space.
+[Install the CLI & connect hooks](docs/setup.md#install-the-cli-with-uv)
+
+## What your agent & CLI can do
+
+- **`storage_status` / `status`**: Free space, cleanup thresholds, optional memory/top-5 process warnings, and Docker/Podman/Kiri VM disk usage.
+- **`scan_storage` / `scan`**: Top 20 largest directories (configurable `--depth`), nested Git repos with ignored build output, and stale AI worktrees (`$CODEX_HOME/worktrees`, `.claude/worktrees`).
+- **`scan_caches` / `scan-caches`**: Instant audit of Go (`go-build`, `go-modules`), Node (`npm`, `pnpm-store`), Python (`uv`, `pip`), Rust (`cargo-registry`, `cargo-git`), Homebrew, Playwright, `golangci-lint`, `goimports`, Codex/Claude storage & desktop caches, and Xcode `DerivedData`, simulator caches, and removable simulator runtimes.
+- **`restore_storage` / `guard`**: Safe, lock-protected cleanup across workspace allowlists, stale Git worktrees, opt-in developer caches, and container runtimes—with `{"dry_run": true}` preview and `{"force": true}` override.
+- **`storage-guard suggest`**: Scans your workspace for Cargo projects and Git-ignored build directories (`.next`, `node_modules`, `.build`, `.venv`) and prints ready-to-paste config entries.
 
 Your workspace path and allowlists live in a per-user local config. Scan results include local paths and may be shared with your agent’s model provider. [Usage guide](docs/usage.md)
 
-## Automate checks
+## Automate & stay protected
 
-Run Storage Guard from the terminal, add advisory hooks to your agents, or schedule checks with a macOS LaunchAgent. The example LaunchAgent runs at sign-in and every five minutes. Advisory hooks can report recovery results to the agent; desktop notifications can also report results or warn about low disk space and high memory use. [Hook and LaunchAgent setup](docs/setup.md#connect-agent-hooks)
+Run Storage Guard from the terminal, attach advisory or enforcing hooks to your AI coding agents, or schedule background checks every 5 minutes with the macOS LaunchAgent. Advisory hooks warn your agent and trigger detached cleanup without blocking; desktop notifications keep you informed when space is low or recovered. [Hook and LaunchAgent setup](docs/setup.md#connect-agent-hooks)
 
-[Publish a release to PyPI](docs/setup.md#publish-a-release-to-pypi)
-
-[Contributing and running checks](CONTRIBUTING.md)
+[Publish a release to PyPI](docs/setup.md#publish-a-release-to-pypi) · [Contributing and running checks](CONTRIBUTING.md)
