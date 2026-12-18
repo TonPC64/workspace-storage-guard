@@ -77,6 +77,17 @@ enum TaskKind {
     WorkspaceScan,
     Suggest,
     CheckUpdates,
+    UpdateCli,
+    UpdateDesktop,
+}
+
+#[derive(Debug, Clone)]
+struct UpdateInfo {
+    cli_latest: Option<String>,
+    cli_needs_update: bool,
+    desktop_asset_url: Option<String>,
+    desktop_needs_update: bool,
+    summary: String,
 }
 
 struct TrayState {
@@ -99,7 +110,7 @@ struct StorageGuardApp {
     caches_output: String,
     workspace_output: String,
     suggest_output: String,
-    update_notice: Option<String>,
+    update_notice: Option<UpdateInfo>,
     config_text: String,
     last_error: Option<String>,
     busy: bool,
@@ -285,9 +296,41 @@ impl StorageGuardApp {
         self.last_error = None;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = check_pypi_updates();
+            let result = check_all_updates();
             let _ = tx.send(TaskResult {
                 kind: TaskKind::CheckUpdates,
+                result,
+            });
+        });
+    }
+
+    fn run_cli_ota(&mut self, version: String) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.last_error = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = ota_update_cli(&version);
+            let _ = tx.send(TaskResult {
+                kind: TaskKind::UpdateCli,
+                result,
+            });
+        });
+    }
+
+    fn run_desktop_ota(&mut self, url: String) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.last_error = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = ota_update_desktop(&url);
+            let _ = tx.send(TaskResult {
+                kind: TaskKind::UpdateDesktop,
                 result,
             });
         });
@@ -329,7 +372,30 @@ impl StorageGuardApp {
                         TaskKind::Caches => self.caches_output = resp.message,
                         TaskKind::WorkspaceScan => self.workspace_output = resp.message,
                         TaskKind::Suggest => self.suggest_output = resp.message,
-                        TaskKind::CheckUpdates => self.update_notice = Some(resp.message),
+                        TaskKind::CheckUpdates => {
+                            self.update_notice = serde_json::from_str::<UpdateInfoPayload>(&resp.message)
+                                .ok()
+                                .map(|p| UpdateInfo {
+                                    cli_latest: p.cli_latest,
+                                    cli_needs_update: p.cli_needs_update,
+                                    desktop_asset_url: p.desktop_asset_url,
+                                    desktop_needs_update: p.desktop_needs_update,
+                                    summary: p.summary,
+                                });
+                        }
+                        TaskKind::UpdateCli => {
+                            self.update_notice = Some(UpdateInfo {
+                                cli_latest: None,
+                                cli_needs_update: false,
+                                desktop_asset_url: None,
+                                desktop_needs_update: false,
+                                summary: resp.message,
+                            });
+                        }
+                        TaskKind::UpdateDesktop => {
+                            self.quitting = true;
+                            std::process::exit(0);
+                        }
                     }
                 }
                 Err(err) => {
@@ -391,18 +457,54 @@ impl StorageGuardApp {
     }
 }
 
-fn invoke_core(subcommand_args: &[String]) -> Result<GuardResponse, String> {
-    let mut cmd = if let Ok(custom) = std::env::var("WSG_BIN") {
-        Command::new(custom)
-    } else if PathBuf::from("../.venv/bin/python").is_file()
+fn find_executable(name: &str, extra_candidates: &[PathBuf]) -> PathBuf {
+    for candidate in extra_candidates {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn resolve_storage_guard_bin() -> (PathBuf, Vec<&'static str>) {
+    if let Ok(custom) = std::env::var("WSG_BIN") {
+        return (PathBuf::from(custom), vec![]);
+    }
+    if PathBuf::from("../.venv/bin/python").is_file()
         && PathBuf::from("../storage_guard.py").is_file()
     {
-        let mut c = Command::new("../.venv/bin/python");
-        c.arg("../storage_guard.py");
-        c
-    } else {
-        Command::new("storage-guard")
-    };
+        return (PathBuf::from("../.venv/bin/python"), vec!["../storage_guard.py"]);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let bin = find_executable(
+        "storage-guard",
+        &[
+            PathBuf::from(&home).join(".local/bin/storage-guard"),
+            PathBuf::from("/opt/homebrew/bin/storage-guard"),
+            PathBuf::from("/usr/local/bin/storage-guard"),
+        ],
+    );
+    (bin, vec![])
+}
+
+fn resolve_uv_bin() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    find_executable(
+        "uv",
+        &[
+            PathBuf::from(&home).join(".local/bin/uv"),
+            PathBuf::from("/opt/homebrew/bin/uv"),
+            PathBuf::from("/usr/local/bin/uv"),
+        ],
+    )
+}
+
+fn invoke_core(subcommand_args: &[String]) -> Result<GuardResponse, String> {
+    let (bin, prefix_args) = resolve_storage_guard_bin();
+    let mut cmd = Command::new(&bin);
+    for arg in prefix_args {
+        cmd.arg(arg);
+    }
 
     cmd.arg("--json");
     for arg in subcommand_args {
@@ -419,19 +521,23 @@ fn invoke_core(subcommand_args: &[String]) -> Result<GuardResponse, String> {
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(format!(
-        "Core exited with {}: {}",
-        output.status,
-        if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        }
-    ))
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if detail.contains("unrecognized arguments: --json") {
+        return Err(
+            "Installed storage-guard CLI is older than v0.5.10 (missing --json). \
+             Use tray menu -> Check for Updates... to upgrade the CLI."
+                .into(),
+        );
+    }
+    Err(format!("Core exited with {}: {}", output.status, detail))
 }
 
 fn installed_cli_version() -> Option<String> {
-    let out = Command::new("uv").args(["tool", "list"]).output().ok()?;
+    let out = Command::new(resolve_uv_bin()).args(["tool", "list"]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("workspace-storage-guard v") {
@@ -441,8 +547,30 @@ fn installed_cli_version() -> Option<String> {
     None
 }
 
-fn check_pypi_updates() -> Result<GuardResponse, String> {
-    let out = Command::new("curl")
+#[derive(serde::Serialize, Deserialize)]
+struct UpdateInfoPayload {
+    cli_latest: Option<String>,
+    cli_needs_update: bool,
+    desktop_latest_tag: Option<String>,
+    desktop_asset_url: Option<String>,
+    desktop_needs_update: bool,
+    summary: String,
+}
+
+fn desktop_asset_name() -> Option<&'static str> {
+    if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        Some("workspace-storage-guard-desktop-macos-arm64-unsigned.zip")
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
+        Some("workspace-storage-guard-desktop-macos-x86_64-unsigned.zip")
+    } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
+        Some("workspace-storage-guard-desktop-linux-x86_64.tar.gz")
+    } else {
+        None
+    }
+}
+
+fn check_all_updates() -> Result<GuardResponse, String> {
+    let pypi_out = Command::new("curl")
         .args([
             "-fsSL",
             "--max-time",
@@ -451,34 +579,220 @@ fn check_pypi_updates() -> Result<GuardResponse, String> {
         ])
         .output()
         .map_err(|e| format!("Could not run curl to check PyPI updates: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "PyPI update check failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let body: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("Invalid JSON from PyPI: {e}"))?;
-    let latest = body["info"]["version"]
-        .as_str()
-        .ok_or_else(|| "PyPI response missing info.version".to_string())?;
-    let installed = installed_cli_version().unwrap_or_else(|| "not installed via uv tool".into());
-    let message = if installed == latest {
-        format!("Up to date! Installed CLI ({installed}) matches latest PyPI release ({latest}).")
+    let cli_latest = if pypi_out.status.success() {
+        serde_json::from_slice::<serde_json::Value>(&pypi_out.stdout)
+            .ok()
+            .and_then(|v| v["info"]["version"].as_str().map(|s| s.to_string()))
     } else {
-        format!(
-            "Update check: installed = {installed}, latest on PyPI = {latest}.\n\
-             Upgrade with: uv tool install --force --default-index https://pypi.org/simple 'workspace-storage-guard=={latest}'"
-        )
+        None
     };
+
+    let cli_installed = installed_cli_version();
+    let cli_needs_update = match (&cli_installed, &cli_latest) {
+        (Some(inst), Some(lat)) => inst != lat,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    let gh_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "https://api.github.com/repos/TonPC64/workspace-storage-guard/releases/latest",
+        ])
+        .output()
+        .ok();
+    let mut desktop_latest_tag = None;
+    let mut desktop_asset_url = None;
+    if let Some(out) = gh_out {
+        if out.status.success() {
+            if let Ok(rel) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                desktop_latest_tag = rel["tag_name"].as_str().map(|s| s.to_string());
+                if let (Some(wanted), Some(assets)) = (desktop_asset_name(), rel["assets"].as_array()) {
+                    for asset in assets {
+                        if asset["name"].as_str() == Some(wanted) {
+                            desktop_asset_url = asset["browser_download_url"].as_str().map(|s| s.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let desktop_current = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let desktop_needs_update = match &desktop_latest_tag {
+        Some(tag) => tag != &desktop_current && desktop_asset_url.is_some(),
+        None => false,
+    };
+
+    let cli_line = match (&cli_installed, &cli_latest) {
+        (Some(inst), Some(lat)) if inst == lat => format!("CLI: up to date ({inst})"),
+        (Some(inst), Some(lat)) => format!("CLI: {inst} -> {lat} available"),
+        (None, Some(lat)) => format!("CLI: not installed via uv tool (latest {lat})"),
+        _ => "CLI: PyPI check unavailable".into(),
+    };
+    let desktop_line = match (&desktop_latest_tag, &desktop_asset_url) {
+        (Some(tag), _) if tag == &desktop_current => format!("Desktop: up to date ({desktop_current})"),
+        (Some(tag), Some(_)) => format!("Desktop: {desktop_current} -> {tag} ready for OTA"),
+        (Some(tag), None) => format!("Desktop: {desktop_current} (latest {tag}, no asset for this arch)"),
+        _ => format!("Desktop: {desktop_current} (GitHub release check unavailable)"),
+    };
+
+    let payload = UpdateInfoPayload {
+        cli_latest,
+        cli_needs_update,
+        desktop_latest_tag,
+        desktop_asset_url,
+        desktop_needs_update,
+        summary: format!("{cli_line}\n{desktop_line}"),
+    };
+    let json_msg = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     Ok(GuardResponse {
         free_bytes: 0,
         min_free_bytes: 0,
         target_free_bytes: 0,
         mode: "updates".into(),
         error: false,
-        message,
+        message: json_msg,
     })
+}
+
+fn ota_update_cli(version: &str) -> Result<GuardResponse, String> {
+    let spec = format!("workspace-storage-guard=={version}");
+    let out = Command::new(resolve_uv_bin())
+        .args([
+            "tool",
+            "install",
+            "--force",
+            "--default-index",
+            "https://pypi.org/simple",
+            &spec,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run uv tool install: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "uv tool install failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(GuardResponse {
+        free_bytes: 0,
+        min_free_bytes: 0,
+        target_free_bytes: 0,
+        mode: "updates".into(),
+        error: false,
+        message: format!("CLI updated to {version} via uv tool!"),
+    })
+}
+
+fn ota_update_desktop(asset_url: &str) -> Result<GuardResponse, String> {
+    let staging = std::env::temp_dir().join("wsg-desktop-ota");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| format!("Failed to create staging dir: {e}"))?;
+
+    if cfg!(target_os = "macos") {
+        let zip_path = staging.join("desktop.zip");
+        let dl = Command::new("curl")
+            .args(["-fsSL", "--max-time", "60", "-o"])
+            .arg(&zip_path)
+            .arg(asset_url)
+            .output()
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if !dl.status.success() {
+            return Err(format!(
+                "Download failed: {}",
+                String::from_utf8_lossy(&dl.stderr).trim()
+            ));
+        }
+        let extract = Command::new("ditto")
+            .arg("-xk")
+            .arg(&zip_path)
+            .arg(&staging)
+            .output()
+            .map_err(|e| format!("Extract failed: {e}"))?;
+        if !extract.status.success() {
+            return Err("Failed to extract macOS .app bundle".into());
+        }
+        let new_app = staging.join("Workspace Storage Guard.app");
+        if !new_app.is_dir() {
+            return Err("Extracted archive did not contain Workspace Storage Guard.app".into());
+        }
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&new_app)
+            .output();
+
+        let target_app = current_macos_app_bundle().unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join("Applications/Workspace Storage Guard.app")
+        });
+        if let Some(parent) = target_app.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_dir_all(&target_app);
+        std::fs::rename(&new_app, &target_app)
+            .map_err(|e| format!("Could not install to {}: {e}", target_app.display()))?;
+        let _ = Command::new("open").arg("-n").arg(&target_app).spawn();
+        Ok(GuardResponse {
+            free_bytes: 0,
+            min_free_bytes: 0,
+            target_free_bytes: 0,
+            mode: "updates".into(),
+            error: false,
+            message: format!("Updated and relaunching {}", target_app.display()),
+        })
+    } else {
+        let tar_path = staging.join("desktop.tar.gz");
+        let dl = Command::new("curl")
+            .args(["-fsSL", "--max-time", "60", "-o"])
+            .arg(&tar_path)
+            .arg(asset_url)
+            .output()
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if !dl.status.success() {
+            return Err(format!(
+                "Download failed: {}",
+                String::from_utf8_lossy(&dl.stderr).trim()
+            ));
+        }
+        let extract = Command::new("tar")
+            .arg("-xzf")
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&staging)
+            .output()
+            .map_err(|e| format!("Extract failed: {e}"))?;
+        if !extract.status.success() {
+            return Err("Failed to extract Linux archive".into());
+        }
+        let new_bin = staging.join("workspace-storage-guard-desktop");
+        let exe = std::env::current_exe().map_err(|e| format!("Cannot locate executable: {e}"))?;
+        std::fs::rename(&new_bin, &exe).map_err(|e| format!("Failed to replace binary: {e}"))?;
+        let _ = Command::new(&exe).spawn();
+        Ok(GuardResponse {
+            free_bytes: 0,
+            min_free_bytes: 0,
+            target_free_bytes: 0,
+            mode: "updates".into(),
+            error: false,
+            message: "Updated and relaunching".into(),
+        })
+    }
+}
+
+fn current_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for ancestor in exe.ancestors() {
+        if ancestor.extension().and_then(|s| s.to_str()) == Some("app") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
 }
 
 // --- Vintage 80s Comic Book Design System Helpers ---
@@ -884,16 +1198,48 @@ impl eframe::App for StorageGuardApp {
                     ui.add_space(10.0);
                 }
 
-                if let Some(notice) = self.update_notice.clone() {
+                if let Some(info) = self.update_notice.clone() {
                     comic_panel(ui, Some("UPDATE CHECK"), BG_SURFACE, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&notice).font(FontId::monospace(11.5)));
-                            if comic_button(ui, "DISMISS", BG_CANVAS, INK_PRIMARY, true).clicked() {
-                                self.update_notice = None;
-                            }
+                            ui.label(RichText::new(&info.summary).font(FontId::monospace(11.5_f32)));
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if comic_button(ui, "DISMISS", BG_CANVAS, INK_PRIMARY, true).clicked() {
+                                    self.update_notice = None;
+                                }
+                                if info.desktop_needs_update {
+                                    if let Some(url) = info.desktop_asset_url.clone() {
+                                        if comic_button(
+                                            ui,
+                                            "UPDATE DESKTOP APP",
+                                            BRAND_RED,
+                                            Color32::WHITE,
+                                            !self.busy,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.run_desktop_ota(url);
+                                        }
+                                    }
+                                }
+                                if info.cli_needs_update {
+                                    if let Some(ver) = info.cli_latest.clone() {
+                                        if comic_button(
+                                            ui,
+                                            "UPDATE CLI NOW",
+                                            BRAND_YELLOW,
+                                            INK_PRIMARY,
+                                            !self.busy,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.run_cli_ota(ver);
+                                        }
+                                    }
+                                }
+                            });
                         });
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(10.0_f32);
                 }
 
                 match self.active_tab {
