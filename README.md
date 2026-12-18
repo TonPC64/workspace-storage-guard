@@ -1,5 +1,9 @@
 # Workspace Storage Guard
 
+<p align="center">
+  <img src="docs/images/workspace-storage-guard-comic.jpg" alt="Workspace Storage Guard comic: The Zero-Byte Avenger" width="600">
+</p>
+
 **Stop losing builds, Docker VMs, and AI coding sessions to "No space left on device."**
 
 Workspace Storage Guard is a local MCP server, CLI, and agent-hook guard for macOS and Linux that watches your disk, finds what is silently eating your SSD, and safely reclaims **10–50+ GiB** of rebuildable artifacts—**without interrupting active builds, dirty Git work, or running containers.**
