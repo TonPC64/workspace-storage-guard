@@ -938,6 +938,8 @@ fn ota_update_cli(version: &str) -> Result<GuardResponse, String> {
             "tool",
             "install",
             "--force",
+            "--refresh-package",
+            "workspace-storage-guard",
             "--default-index",
             "https://pypi.org/simple",
             &spec,
