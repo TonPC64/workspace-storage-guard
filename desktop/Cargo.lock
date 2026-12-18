@@ -4416,7 +4416,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-storage-guard-desktop"
-version = "0.5.11"
+version = "0.5.13"
 dependencies = [
  "eframe",
  "image",
