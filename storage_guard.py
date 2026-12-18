@@ -1740,7 +1740,14 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
         return "\n".join([summary, *details])
 
 
-def reply(mode, client, error, message):
+def reply(mode, client, error, message, *, json_output=False, json_data=None):
+    if json_output:
+        payload = dict(json_data or {})
+        payload["mode"] = mode
+        payload["error"] = error
+        payload["message"] = message
+        print(json.dumps(payload))
+        return 2 if error else 0
     if mode == "hook":
         if error and client == "copilot":
             print(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": message}))
@@ -1879,6 +1886,7 @@ def scan_depth(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--json", action="store_true", help="emit structured JSON output")
     commands = parser.add_subparsers(dest="mode", required=True)
     for mode in ("status", "test-notification", "scan-caches", "suggest"):
         commands.add_parser(mode)
@@ -1901,8 +1909,15 @@ def main():
         return 0
     path = args.config.expanduser().absolute()
     enforce = False
+    json_data = {}
     try:
         workspace, minimum, target, projects, cargo, generated, data = read_config(path)
+        json_data = {
+            "workspace": str(workspace),
+            "free_bytes": free_bytes(workspace),
+            "min_free_bytes": minimum,
+            "target_free_bytes": target,
+        }
         if args.mode == "status":
             containers = ""
             settings = data.get("containers", {})
@@ -1965,8 +1980,11 @@ def main():
         if args.mode == "hook" and not enforce:
             print(f"Workspace storage guard: {err}", file=sys.stderr)
             return 0
-        return reply(args.mode, client, True, f"Workspace storage guard: {err}")
-    return reply(args.mode, client, False, message)
+        return reply(args.mode, client, True, f"Workspace storage guard: {err}",
+                     json_output=args.json, json_data=json_data)
+    if args.mode in ("guard", "background"):
+        json_data["free_bytes"] = free_bytes(workspace)
+    return reply(args.mode, client, False, message, json_output=args.json, json_data=json_data)
 
 
 if __name__ == "__main__":
