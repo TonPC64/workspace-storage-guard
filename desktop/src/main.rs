@@ -112,6 +112,7 @@ struct StorageGuardApp {
     suggest_output: String,
     update_notice: Option<UpdateInfo>,
     config_text: String,
+    config_feedback: Option<(bool, String)>,
     last_error: Option<String>,
     busy: bool,
     confirm_clean: bool,
@@ -187,11 +188,76 @@ fn build_tray() -> Option<TrayState> {
     })
 }
 
-fn read_local_config_text() -> String {
+fn local_config_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     let xdg = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
-    let path = PathBuf::from(xdg).join("workspace-storage-guard/config.json");
+    PathBuf::from(xdg).join("workspace-storage-guard/config.json")
+}
+
+fn read_local_config_text() -> String {
+    let path = local_config_path();
     std::fs::read_to_string(&path).unwrap_or_else(|e| format!("Could not read {}: {e}", path.display()))
+}
+
+fn save_local_config_text(raw: &str) -> Result<PathBuf, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid JSON: {e}"))?;
+    if !parsed.is_object() {
+        return Err("config.json must be a JSON object.".to_string());
+    }
+    let path = local_config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
+    }
+    let formatted = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?
+    );
+    std::fs::write(&path, formatted).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn merge_suggested_into_config(current: &str, suggested: &str) -> Result<(String, usize), String> {
+    let mut current_val: serde_json::Value = serde_json::from_str(current)
+        .map_err(|e| format!("Current config.json is not valid JSON: {e}"))?;
+    let current_obj = current_val
+        .as_object_mut()
+        .ok_or_else(|| "Current config.json must be a JSON object.".to_string())?;
+
+    let suggested_val: serde_json::Value = serde_json::from_str(suggested)
+        .map_err(|e| format!("Suggested output is not valid JSON: {e}"))?;
+    let suggested_obj = suggested_val
+        .as_object()
+        .ok_or_else(|| "Suggested output must be a JSON object.".to_string())?;
+
+    let mut added = 0usize;
+    for (key, val) in suggested_obj {
+        match (current_obj.get_mut(key), val) {
+            (Some(serde_json::Value::Array(existing)), serde_json::Value::Array(new_items)) => {
+                for item in new_items {
+                    if !existing.contains(item) {
+                        existing.push(item.clone());
+                        added += 1;
+                    }
+                }
+            }
+            (None, serde_json::Value::Array(new_items)) => {
+                added += new_items.len();
+                current_obj.insert(key.clone(), serde_json::Value::Array(new_items.clone()));
+            }
+            (None, other) => {
+                added += 1;
+                current_obj.insert(key.clone(), other.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let formatted = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&current_val).map_err(|e| e.to_string())?
+    );
+    Ok((formatted, added))
 }
 
 fn parse_queue_entries(message: &str) -> Vec<QueueEntry> {
@@ -260,6 +326,7 @@ impl StorageGuardApp {
             suggest_output: "Click \"Suggest Config\" to discover Cargo & disposable paths.".into(),
             update_notice: None,
             config_text: read_local_config_text(),
+            config_feedback: None,
             last_error: None,
             busy: false,
             confirm_clean: false,
@@ -1477,7 +1544,11 @@ impl eframe::App for StorageGuardApp {
                     }
                     Tab::Config => {
                         comic_panel(ui, Some("LOCAL CONFIG & SUGGEST"), BG_SURFACE, |ui| {
-                            ui.horizontal(|ui| {
+                            let has_valid_suggest =
+                                serde_json::from_str::<serde_json::Value>(&self.suggest_output)
+                                    .map(|v| v.is_object())
+                                    .unwrap_or(false);
+                            ui.horizontal_wrapped(|ui| {
                                 if comic_button(
                                     ui,
                                     "Suggest Config",
@@ -1489,18 +1560,86 @@ impl eframe::App for StorageGuardApp {
                                 {
                                     self.run_command(TaskKind::Suggest, &["suggest"]);
                                 }
+                                if comic_button(
+                                    ui,
+                                    "Merge Suggested -> Config",
+                                    BRAND_BLUE,
+                                    Color32::WHITE,
+                                    has_valid_suggest,
+                                )
+                                .clicked()
+                                {
+                                    match merge_suggested_into_config(
+                                        &self.config_text,
+                                        &self.suggest_output,
+                                    ) {
+                                        Ok((merged, added)) => {
+                                            self.config_text = merged;
+                                            let msg = if added > 0 {
+                                                format!("Merged {added} new entries into editor — click Save config.json to write.")
+                                            } else {
+                                                "No new entries to merge — config.json already includes all suggestions.".to_string()
+                                            };
+                                            self.config_feedback = Some((true, msg));
+                                        }
+                                        Err(err) => {
+                                            self.config_feedback = Some((false, err));
+                                        }
+                                    }
+                                }
+                                if comic_button(
+                                    ui,
+                                    "Save config.json",
+                                    STATUS_SAFE,
+                                    Color32::WHITE,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    match save_local_config_text(&self.config_text) {
+                                        Ok(path) => {
+                                            self.config_text = read_local_config_text();
+                                            self.config_feedback = Some((
+                                                true,
+                                                format!("Saved {}", path.display()),
+                                            ));
+                                            if !self.busy {
+                                                self.run_command(TaskKind::Status, &["status"]);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.config_feedback = Some((false, err));
+                                        }
+                                    }
+                                }
                                 if comic_button(ui, "Reload config.json", BG_CANVAS, INK_PRIMARY, true)
                                     .clicked()
                                 {
                                     self.config_text = read_local_config_text();
+                                    self.config_feedback =
+                                        Some((true, "Reloaded config.json from disk.".to_string()));
                                 }
                             });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Path: {}", local_config_path().display()))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(90, 82, 72)),
+                            );
+                            if let Some((ok, msg)) = &self.config_feedback {
+                                ui.add_space(4.0);
+                                let color = if *ok { STATUS_SAFE } else { BRAND_RED };
+                                ui.label(RichText::new(msg).strong().size(12.0).color(color));
+                            }
                             ui.add_space(8.0);
                             ui.columns(2, |cols| {
-                                cols[0].label(RichText::new("Current config.json").strong());
+                                cols[0].label(
+                                    RichText::new("Current config.json (editable)").strong(),
+                                );
                                 egui::ScrollArea::vertical().id_salt("cfg").show(&mut cols[0], |ui| {
                                     ui.add(
-                                        egui::TextEdit::multiline(&mut self.config_text.clone())
+                                        egui::TextEdit::multiline(&mut self.config_text)
                                             .font(FontId::monospace(11.0))
                                             .desired_width(f32::INFINITY),
                                     );
@@ -1537,4 +1676,34 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(StorageGuardApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_suggested_into_config;
+
+    #[test]
+    fn merge_suggested_deduplicates_and_adds_new_entries() {
+        let current = r#"{
+  "min_free_gib": 40,
+  "cargo_projects": ["Public/existing"],
+  "disposable_paths": ["a/node_modules"]
+}"#;
+        let suggested = r#"{
+  "cargo_projects": ["Public/existing", "Public/new-crate"],
+  "disposable_paths": ["a/node_modules", "b/.next"]
+}"#;
+        let (merged, added) = merge_suggested_into_config(current, suggested).unwrap();
+        assert_eq!(added, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["min_free_gib"], 40);
+        assert_eq!(parsed["cargo_projects"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["disposable_paths"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn merge_suggested_rejects_invalid_json() {
+        let err = merge_suggested_into_config("{bad", "{}").unwrap_err();
+        assert!(err.contains("not valid JSON"));
+    }
 }
