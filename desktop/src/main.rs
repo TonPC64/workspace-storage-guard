@@ -682,7 +682,7 @@ fn ota_update_desktop(asset_url: &str) -> Result<GuardResponse, String> {
         if !new_app.is_dir() {
             return Err("Extracted archive did not contain Workspace Storage Guard.app".into());
         }
-        let _ = Command::new("xattr")
+        let _ = Command::new("/usr/bin/xattr")
             .args(["-dr", "com.apple.quarantine"])
             .arg(&new_app)
             .output();
