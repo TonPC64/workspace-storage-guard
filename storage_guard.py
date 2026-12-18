@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 
 GIB = 1024 ** 3
@@ -40,6 +41,8 @@ ACTIVE_WORK = {
     "pnpm-store": r"(?:(?:\S*/)?node\s+)?(?:\S*/)?pnpm(?:\.cjs)?\s+(?:install|i|ci|add|update)(?:\s|$)",
     "playwright": r"(?:\S*/)?playwright(?:\s|$)",
     "golangci-lint": r"(?:\S*/)?golangci-lint(?:\s|$)",
+    "codex-desktop": r"(?:^|/)(?:ChatGPT|Codex)\.app/|(?:^|/)(?:[Cc]odex|codex-[^/ ]+)(?:\s|$)",
+    "claude-desktop": r"(?:^|/)[Cc]laude\.app/|(?:^|/)[Cc]laude(?:\s|$)",
     "docker": (r"(?:(?:\S*/)?docker\s+(?:build|buildx|compose)(?:\s|$)|"
                r"(?:\S*/)?docker-compose(?:\s|$)|"
                r"(?:(?:\S*/)?python(?:3(?:\.\d+)?)?\s+)?(?:\S*/)?pre-commit(?:\s|$))"),
@@ -65,7 +68,14 @@ DIRECTORY_CACHES = {
     "golangci-lint": ("golangci-lint",),
     "goimports": ("goimports",),
 }
-SPECIAL_CACHES = ("xcode-derived-data", "xcode-simulator-caches", *DIRECTORY_CACHES)
+AI_DESKTOP_CACHES = ("codex-desktop", "claude-desktop")
+SPECIAL_CACHES = (
+    "xcode-derived-data",
+    "xcode-simulator-caches",
+    "xcode-unused-runtimes",
+    *DIRECTORY_CACHES,
+    *AI_DESKTOP_CACHES,
+)
 TEST_IMAGE_PATTERN = re.compile(r"^pre-commit-integration-.*-test:")
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / (
     "workspace-storage-guard/config.json"
@@ -140,10 +150,13 @@ def read_config(path):
     ):
         raise GuardError("List supported cache names in a cache_cleanup JSON array.")
     worktree_cleanup = data.get("worktree_cleanup", {})
-    if not isinstance(worktree_cleanup, dict) or worktree_cleanup.keys() - {"enabled", "roots"} or (
-        type(worktree_cleanup.get("enabled", False)) is not bool
-    ):
-        raise GuardError("Use worktree_cleanup.enabled boolean and optional roots array.")
+    if not isinstance(worktree_cleanup, dict) or worktree_cleanup.keys() - {
+        "enabled", "roots", "force_idle_days"
+    } or type(worktree_cleanup.get("enabled", False)) is not bool:
+        raise GuardError("Use worktree_cleanup.enabled boolean, optional roots array, and optional force_idle_days.")
+    force_idle_days = worktree_cleanup.get("force_idle_days")
+    if force_idle_days is not None and (type(force_idle_days) is not int or force_idle_days < 1):
+        raise GuardError("Set worktree_cleanup.force_idle_days to a positive integer.")
     roots = worktree_cleanup.get("roots", [])
     if not isinstance(roots, list) or any(not isinstance(entry, str) or not entry for entry in roots):
         raise GuardError("List worktree_cleanup.roots in a JSON array of paths.")
@@ -379,27 +392,50 @@ def discover_worktrees(workspace, roots=()):
     return found
 
 
+SKIP_REPO_WALK_DIRS = frozenset({".git", *IGNORED_BUILD_DIRS})
+
+
+def discover_git_repos(workspace, deadline, max_depth=4):
+    repos = []
+
+    def walk(directory, depth):
+        if time.monotonic() >= deadline or depth > max_depth:
+            return
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if time.monotonic() >= deadline:
+                return
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if (entry / ".git").exists():
+                repos.append(entry)
+                continue
+            if entry.name not in SKIP_REPO_WALK_DIRS and depth < max_depth:
+                walk(entry, depth + 1)
+
+    if workspace.is_dir():
+        walk(workspace, 1)
+    return repos
+
+
 def scan_repo_ignored_summary(workspace, deadline):
     if not workspace.is_dir() or shutil.which("git") is None:
         return []
     repos = []
-    try:
-        children = sorted(workspace.iterdir())
-    except OSError:
-        return []
-    for child in children:
+    for repo in discover_git_repos(workspace, deadline):
         if time.monotonic() >= deadline:
             break
-        if not child.is_dir() or child.is_symlink() or not (child / ".git").exists():
-            continue
         total = 0
         details = []
         for name in IGNORED_BUILD_DIRS:
-            candidate = child / name
+            candidate = repo / name
             if not candidate.is_dir() or candidate.is_symlink():
                 continue
             ignored = subprocess.run(
-                ["git", "-C", str(child), "check-ignore", "-q", "--", name],
+                ["git", "-C", str(repo), "check-ignore", "-q", "--", name],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=min(2, max(0.1, deadline - time.monotonic())),
             )
@@ -410,7 +446,7 @@ def scan_repo_ignored_summary(workspace, deadline):
                 total += size
                 details.append(f"{name} {format_bytes(size)}")
         if total > 0:
-            repos.append((total, child.name, ", ".join(details)))
+            repos.append((total, str(repo.relative_to(workspace)), ", ".join(details)))
     if not repos:
         return []
     lines = ["", "Git repositories with ignored build/dependency output:"]
@@ -419,6 +455,41 @@ def scan_repo_ignored_summary(workspace, deadline):
         for total, name, detail in sorted(repos, reverse=True)[:10]
     )
     return lines
+
+
+def suggest_config(workspace, existing_projects=(), existing_generated=(), deadline=None):
+    deadline = deadline or (time.monotonic() + 30)
+    existing_proj_set = {Path(p).as_posix() for p in existing_projects}
+    existing_gen_set = {Path(p).as_posix() for p in existing_generated}
+    suggested_cargo = []
+    suggested_disposable = []
+    has_git = shutil.which("git") is not None
+    for repo in discover_git_repos(workspace, deadline):
+        if time.monotonic() >= deadline:
+            break
+        rel_repo = repo.relative_to(workspace).as_posix()
+        if (repo / "Cargo.toml").is_file() and (repo / "target").is_dir() and rel_repo not in existing_proj_set:
+            suggested_cargo.append(rel_repo)
+        if not has_git:
+            continue
+        for name in ("node_modules", ".next", ".build", ".venv"):
+            candidate = repo / name
+            if not candidate.is_dir() or candidate.is_symlink():
+                continue
+            rel_path = f"{rel_repo}/{name}"
+            if rel_path in existing_gen_set:
+                continue
+            ignored = subprocess.run(
+                ["git", "-C", str(repo), "check-ignore", "-q", "--", name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=min(2, max(0.1, deadline - time.monotonic())),
+            )
+            if ignored.returncode == 0:
+                suggested_disposable.append(rel_path)
+    return json.dumps({
+        "cargo_projects": suggested_cargo,
+        "disposable_paths": suggested_disposable,
+    }, indent=2)
 
 
 def scan_worktrees_summary(workspace, deadline):
@@ -550,8 +621,59 @@ def user_cache_root(home=None):
 
 
 def directory_cache_paths(name, home=None):
-    root = user_cache_root(home)
+    base = home or Path.home()
+    if name == "codex-desktop":
+        if sys.platform != "darwin":
+            return []
+        profiles = (
+            base / "Library/Caches/Codex/Default",
+            base / "Library/Caches/Codex/Default/Partitions/codex-browser-app",
+        )
+        return [profile / sub for profile in profiles for sub in ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache")]
+    if name == "claude-desktop":
+        profile = (base / "Library/Application Support/Claude" if sys.platform == "darwin"
+                   else Path(os.environ.get("XDG_CONFIG_HOME") or base / ".config").expanduser() / "Claude")
+        return [profile / sub for sub in ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache")]
+    root = user_cache_root(base)
     return [root / subdir for subdir in DIRECTORY_CACHES[name]]
+
+
+def list_removable_simulator_runtimes(deadline):
+    if sys.platform != "darwin":
+        return [], "macOS only"
+    xcrun = shutil.which("xcrun")
+    if not xcrun:
+        return [], "xcrun is unavailable"
+    try:
+        run_local([xcrun, "--find", "simctl"], deadline)
+        runtimes_raw = run_local([xcrun, "simctl", "runtime", "list", "-j"], deadline, limit=15)
+        devices_raw = run_local([xcrun, "simctl", "list", "devices", "-j"], deadline, limit=15)
+        runtimes_data = json.loads(runtimes_raw)
+        devices_data = json.loads(devices_raw).get("devices", {})
+    except (GuardError, OSError, ValueError, subprocess.SubprocessError) as error:
+        return [], f"could not inspect simulator runtimes: {error}"
+    removable = []
+    for image in runtimes_data.values():
+        if not isinstance(image, dict):
+            continue
+        identifier = image.get("identifier", "")
+        runtime_id = image.get("runtimeIdentifier")
+        if not (image.get("deletable") and image.get("state") == "Ready" and runtime_id):
+            continue
+        try:
+            uuid.UUID(identifier)
+        except (TypeError, ValueError):
+            continue
+        if devices_data.get(runtime_id):
+            continue
+        platform = image.get("platformIdentifier", "").replace("com.apple.platform.", "").replace("simulator", "")
+        platform_name = {"iphone": "iOS", "appletv": "tvOS", "watch": "watchOS", "xr": "visionOS"}.get(
+            platform, "Simulator"
+        )
+        title = f"{platform_name} {image.get('version', '')}".strip()
+        size = image.get("sizeBytes") if isinstance(image.get("sizeBytes"), int) else 0
+        removable.append((identifier, title, size))
+    return removable, None
 
 
 def scan_caches(deadline):
@@ -562,6 +684,12 @@ def scan_caches(deadline):
         "cargo-registry": cargo_home / "registry",
         "cargo-git": cargo_home / "git",
     }
+    codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser()
+    if codex_home.is_dir():
+        paths["codex-storage"] = codex_home
+    claude_projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser() / "projects"
+    if claude_projects.is_dir():
+        paths["claude-projects"] = claude_projects
     if sys.platform == "darwin":
         paths["xcode-derived-data"] = home / "Library/Developer/Xcode/DerivedData"
         sim_caches = home / "Library/Developer/CoreSimulator/Caches"
@@ -595,7 +723,7 @@ def scan_caches(deadline):
                 sizes.append((size, name, path))
         except (GuardError, OSError, RuntimeError, ValueError):
             unavailable.append(f"{name}: size unavailable")
-    for name in DIRECTORY_CACHES:
+    for name in (*DIRECTORY_CACHES, *AI_DESKTOP_CACHES):
         existing = [path for path in directory_cache_paths(name, home) if path.is_dir()]
         if not existing:
             continue
@@ -611,6 +739,12 @@ def scan_caches(deadline):
                 pass
         if measured:
             sizes.append((total, name, ", ".join(str(p) for p in existing)))
+    if sys.platform == "darwin":
+        runtimes, _ = list_removable_simulator_runtimes(deadline)
+        if runtimes:
+            total_runtime_bytes = sum(size for _, _, size in runtimes)
+            summary = ", ".join(title for _, title, _ in runtimes)
+            sizes.append((total_runtime_bytes, "xcode-unused-runtimes", summary))
     lines = ["Developer cache disk usage (sizes are not necessarily reclaimable):"]
     lines.extend(f"- {name}: {format_bytes(size)} ({path})" for size, name, path in sorted(sizes, reverse=True))
     lines.extend(f"- {item}" for item in unavailable)
@@ -758,7 +892,24 @@ def clean_cache(name, filesystem, deadline):
         run_local([executable, *args], deadline, limit=limit, cwd=cwd, env=env)
         return True
 
-    if name in DIRECTORY_CACHES:
+    if name == "xcode-unused-runtimes":
+        runtimes, _ = list_removable_simulator_runtimes(deadline)
+        if not runtimes:
+            return False
+        busy = subprocess.run(["pgrep", "-x", "Xcode|Simulator|xcodebuild|XCBBuildService"],
+                              stdout=subprocess.DEVNULL, timeout=min(5, max(0, deadline - time.monotonic())))
+        if busy.returncode != 1:
+            raise GuardError("Quit Xcode and Simulator before removing simulator runtimes.")
+        xcrun = shutil.which("xcrun")
+        cleaned_any = False
+        for identifier, _, _ in runtimes:
+            preview = run_local([xcrun, "simctl", "runtime", "delete", identifier, "--dry-run"], deadline, limit=30)
+            if "Would delete" in preview and identifier.lower() in preview.lower():
+                run_local([xcrun, "simctl", "runtime", "delete", identifier], deadline, limit=60)
+                cleaned_any = True
+        return cleaned_any
+
+    if name in (*DIRECTORY_CACHES, *AI_DESKTOP_CACHES):
         directories, _ = inspect_directory_cache(name, filesystem, deadline)
         if not directories:
             return False
@@ -832,7 +983,21 @@ def preview_cache(name, filesystem, deadline):
                 pass
         return f"Would clean cache {name} ({' '.join((tool, *args))}{detail})."
 
-    if name in DIRECTORY_CACHES:
+    if name == "xcode-unused-runtimes":
+        runtimes, reason = list_removable_simulator_runtimes(deadline)
+        if reason:
+            return f"Skipped cache xcode-unused-runtimes: {reason}."
+        if not runtimes:
+            return "Skipped cache xcode-unused-runtimes: no removable unused simulator runtimes."
+        busy = subprocess.run(["pgrep", "-x", "Xcode|Simulator|xcodebuild|XCBBuildService"],
+                              stdout=subprocess.DEVNULL, timeout=min(5, max(0, deadline - time.monotonic())))
+        if busy.returncode != 1:
+            return "Skipped cache xcode-unused-runtimes: Quit Xcode and Simulator before removing simulator runtimes."
+        total = sum(size for _, _, size in runtimes)
+        titles = ", ".join(title for _, title, _ in runtimes)
+        return f"Would clean cache xcode-unused-runtimes ({format_bytes(total)}: {titles})."
+
+    if name in (*DIRECTORY_CACHES, *AI_DESKTOP_CACHES):
         try:
             directories, reason = inspect_directory_cache(name, filesystem, deadline)
         except (GuardError, OSError, subprocess.SubprocessError) as error:
@@ -1163,20 +1328,20 @@ def preview_containers(settings, deadline):
     return f"Would clean {label} container resources ({', '.join(steps)})."
 
 
-def inspect_git_worktree(worktree, deadline, cwd_snapshot=None):
+def inspect_git_worktree(worktree, deadline, cwd_snapshot=None, *, force_idle_days=None):
     if worktree.is_symlink() or (worktree.exists() and worktree.resolve() != worktree):
-        return None, "contains a symlink"
+        return None, "contains a symlink", False
     if not worktree.is_dir():
-        return None, "does not exist"
+        return None, "does not exist", False
     if worktree.stat().st_uid != os.getuid():
-        return None, "not owned by current user"
+        return None, "not owned by current user", False
     if shutil.which("git") is None:
-        return None, "git is unavailable"
+        return None, "git is unavailable", False
     try:
         git_dir = Path(run_local(["git", "-C", str(worktree), "rev-parse", "--git-dir"], deadline).strip())
         common_dir = Path(run_local(["git", "-C", str(worktree), "rev-parse", "--git-common-dir"], deadline).strip())
     except (GuardError, OSError, subprocess.SubprocessError):
-        return None, "not a valid Git worktree"
+        return None, "not a valid Git worktree", False
     if not git_dir.is_absolute():
         git_dir = (worktree / git_dir).resolve()
     else:
@@ -1186,7 +1351,7 @@ def inspect_git_worktree(worktree, deadline, cwd_snapshot=None):
     else:
         common_dir = common_dir.resolve()
     if git_dir == common_dir:
-        return None, "primary Git checkout is protected"
+        return None, "primary Git checkout is protected", False
     main_repo = common_dir.parent
     porcelain = run_local(["git", "-C", str(main_repo), "worktree", "list", "--porcelain"], deadline)
     current_path = None
@@ -1194,10 +1359,7 @@ def inspect_git_worktree(worktree, deadline, cwd_snapshot=None):
         if line.startswith("worktree "):
             current_path = Path(line.removeprefix("worktree ")).resolve()
         elif line.startswith("locked") and current_path == worktree.resolve():
-            return None, "worktree is locked"
-    status = run_local(["git", "-C", str(worktree), "status", "--porcelain", "--ignored"], deadline)
-    if status.strip():
-        return None, "contains local changes, untracked files, or ignored files"
+            return None, "worktree is locked", False
     branch = subprocess.run(["git", "-C", str(worktree), "symbolic-ref", "-q", "HEAD"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=min(5, max(0.1, deadline - time.monotonic())))
@@ -1205,7 +1367,7 @@ def inspect_git_worktree(worktree, deadline, cwd_snapshot=None):
         refs = run_local(["git", "-C", str(worktree), "for-each-ref", "--points-at=HEAD",
                           "refs/heads", "refs/tags"], deadline)
         if not refs.strip():
-            return None, "detached HEAD has no branch or tag"
+            return None, "detached HEAD has no branch or tag", False
     if cwd_snapshot is None:
         cwd_snapshot = lsof_cwd_snapshot(deadline)
     if isinstance(cwd_snapshot, Exception):
@@ -1213,21 +1375,33 @@ def inspect_git_worktree(worktree, deadline, cwd_snapshot=None):
     for field in cwd_snapshot.split(b"\0"):
         field = field.lstrip(b"\n")
         if field.startswith(b"n/") and Path(os.fsdecode(field[1:])).is_relative_to(worktree):
-            return None, "a process is working in this worktree"
+            return None, "a process is working in this worktree", False
+    status = run_local(["git", "-C", str(worktree), "status", "--porcelain", "--ignored"], deadline)
+    dirty = bool(status.strip())
+    if dirty and force_idle_days is None:
+        return None, "contains local changes, untracked files, or ignored files", False
+    idle_minutes = (force_idle_days * 1440) if dirty else 1440
     recent = subprocess.check_output(
-        ["find", "-P", str(worktree), "-xdev", "-mmin", "-1440", "-print", "-quit"],
+        ["find", "-P", str(worktree), "-xdev", "-mmin", f"-{idle_minutes}", "-print", "-quit"],
         timeout=max(0.1, deadline - time.monotonic()),
     )
     if recent:
-        return None, "modified in the past 24 hours"
-    return main_repo, None
+        detail = f"modified in the past {force_idle_days} days" if dirty else "modified in the past 24 hours"
+        return None, detail, False
+    return main_repo, None, dirty
 
 
-def clean_git_worktree(worktree, deadline, cwd_snapshot=None):
-    main_repo, reason = inspect_git_worktree(worktree, deadline, cwd_snapshot)
+def clean_git_worktree(worktree, deadline, cwd_snapshot=None, *, force_idle_days=None):
+    main_repo, reason, needs_force = inspect_git_worktree(
+        worktree, deadline, cwd_snapshot, force_idle_days=force_idle_days
+    )
     if main_repo is None:
         return False, reason
-    run_local(["git", "-C", str(main_repo), "worktree", "remove", str(worktree)], deadline, limit=30)
+    command = ["git", "-C", str(main_repo), "worktree", "remove"]
+    if needs_force:
+        command.append("--force")
+    command.append(str(worktree))
+    run_local(command, deadline, limit=30)
     return True, None
 
 
@@ -1323,13 +1497,16 @@ def preview_recovery(workspace, before, minimum, target, projects, cargo, genera
                     items.append("- Cleanup preview reached its time limit.")
                     break
                 try:
-                    main_repo, reason = inspect_git_worktree(worktree, deadline, cwd_snapshot)
+                    main_repo, reason, needs_force = inspect_git_worktree(
+                        worktree, deadline, cwd_snapshot, force_idle_days=worktree_cfg.get("force_idle_days")
+                    )
                     if main_repo is None:
                         items.append(f"- Skipped worktree {worktree}: {reason}.")
                     else:
                         size = directory_bytes(worktree, deadline)
                         detail = f" ({format_bytes(size)})" if size is not None else ""
-                        items.append(f"- Would remove worktree {worktree}{detail}.")
+                        mode = " (force)" if needs_force else ""
+                        items.append(f"- Would remove worktree{mode} {worktree}{detail}.")
                 except (GuardError, OSError, subprocess.SubprocessError) as error:
                     details = getattr(error, "stderr", None) or str(error)
                     items.append(f"- Skipped worktree {worktree}: {details.strip()[-400:]}")
@@ -1466,7 +1643,9 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
                 try:
                     step_before = free_bytes(workspace)
                     measured = directory_bytes(worktree, deadline)
-                    cleaned, reason = clean_git_worktree(worktree, deadline)
+                    cleaned, reason = clean_git_worktree(
+                        worktree, deadline, force_idle_days=worktree_cfg.get("force_idle_days")
+                    )
                     if cleaned:
                         step_after = free_bytes(workspace)
                         actions.append(f"Removed worktree {worktree}{measured_suffix(measured, step_before, step_after)}.")
@@ -1648,7 +1827,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("status", "test-notification", "scan-caches"):
+    for mode in ("status", "test-notification", "scan-caches", "suggest"):
         commands.add_parser(mode)
     background_command = commands.add_parser("background")
     background_command.add_argument("--hook-client", choices=("claude", "codex", "copilot", "hermes"),
@@ -1699,6 +1878,8 @@ def main():
             )
         elif args.mode == "scan-caches":
             message = scan_caches(time.monotonic() + 180)
+        elif args.mode == "suggest":
+            message = suggest_config(workspace, projects, generated, time.monotonic() + 30)
         elif args.mode == "hook" and (args.event != "tool" or data.get("hook_mode") != "enforce"):
             advisory_hook(path, workspace, minimum, target, data, args.event, client)
             return 0

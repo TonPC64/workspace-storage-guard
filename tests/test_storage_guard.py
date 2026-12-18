@@ -1109,6 +1109,126 @@ class StorageGuardTest(unittest.TestCase):
         self.assertIn(["docker", "image", "rm", "pre-commit-integration-old-test:latest"], calls)
         self.assertFalse(any("pre-commit-integration-new-test:latest" in c for c in calls))
 
+    def test_xcode_unused_runtimes_checks_devices_and_dry_run_before_delete(self):
+        runtime_id = "11111111-1111-1111-1111-111111111111"
+        busy_id = "22222222-2222-2222-2222-222222222222"
+        runtimes_json = json.dumps({
+            runtime_id: {
+                "identifier": runtime_id,
+                "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.iOS-17-0",
+                "platformIdentifier": "com.apple.platform.iphonesimulator",
+                "version": "17.0",
+                "sizeBytes": 4 * guard.GIB,
+                "state": "Ready",
+                "deletable": True,
+            },
+            busy_id: {
+                "identifier": busy_id,
+                "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-0",
+                "platformIdentifier": "com.apple.platform.iphonesimulator",
+                "version": "18.0",
+                "sizeBytes": 5 * guard.GIB,
+                "state": "Ready",
+                "deletable": True,
+            },
+        })
+        devices_json = json.dumps({
+            "devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-17-0": [],
+                "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [{"state": "Shutdown"}],
+            }
+        })
+        calls = []
+
+        def fake_run_local(command, *args, **kwargs):
+            calls.append(command)
+            if command[-2:] == ["--find", "simctl"]:
+                return "/usr/bin/simctl"
+            if command[-3:] == ["runtime", "list", "-j"]:
+                return runtimes_json
+            if command[-3:] == ["list", "devices", "-j"]:
+                return devices_json
+            if command[-1] == "--dry-run":
+                return f"Would delete {runtime_id}"
+            return ""
+
+        with patch.object(guard.sys, "platform", "darwin"), \
+                patch.object(guard.shutil, "which", return_value="/usr/bin/xcrun"), \
+                patch.object(guard, "run_local", side_effect=fake_run_local), \
+                patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+            cleaned = guard.clean_cache("xcode-unused-runtimes", self.root.stat().st_dev, time.monotonic() + 10)
+        self.assertTrue(cleaned)
+        self.assertIn(["/usr/bin/xcrun", "simctl", "runtime", "delete", runtime_id, "--dry-run"], calls)
+        self.assertIn(["/usr/bin/xcrun", "simctl", "runtime", "delete", runtime_id], calls)
+        self.assertFalse(any(busy_id in c for c in calls if "delete" in c))
+
+    def test_ai_desktop_caches_and_agent_storage_reporting(self):
+        fake_home = (self.root / "home").resolve()
+        codex_home = fake_home / ".codex"
+        claude_projects = fake_home / ".claude/projects"
+        claude_cache = fake_home / "Library/Application Support/Claude/Cache"
+        codex_home.mkdir(parents=True)
+        claude_projects.mkdir(parents=True)
+        claude_cache.mkdir(parents=True)
+        (claude_cache / "entry").write_text("cached")
+        with patch.object(guard.sys, "platform", "darwin"), \
+                patch.object(guard.Path, "home", return_value=fake_home), \
+                patch.dict(os.environ, {"CODEX_HOME": str(codex_home), "CLAUDE_CONFIG_DIR": str(fake_home / ".claude")}), \
+                patch.object(guard, "CACHE_SCAN_COMMANDS", {}), \
+                patch.object(guard, "directory_bytes", return_value=512 * guard.MIB):
+            scan_out = guard.scan_caches(time.monotonic() + 10)
+        self.assertIn("codex-storage:", scan_out)
+        self.assertIn("claude-projects:", scan_out)
+        self.assertIn("claude-desktop:", scan_out)
+        with patch.object(guard.sys, "platform", "darwin"), \
+                patch.object(guard.Path, "home", return_value=fake_home), \
+                patch.object(guard, "check_active_work", return_value=None):
+            self.assertTrue(guard.clean_cache("claude-desktop", fake_home.stat().st_dev, time.monotonic() + 10))
+            self.assertFalse((claude_cache / "entry").exists())
+
+    def test_suggest_config_finds_nested_repos_and_excludes_existing(self):
+        nested = self.root / "team/nested-web"
+        nested.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=nested, check=True)
+        (nested / ".gitignore").write_text("node_modules/\n.next/\n")
+        (nested / "node_modules").mkdir()
+        (nested / ".next").mkdir()
+        result = json.loads(guard.suggest_config(
+            self.root,
+            existing_projects=["example"],
+            existing_generated=["team/nested-web/node_modules"],
+            deadline=time.monotonic() + 10,
+        ))
+        self.assertNotIn("example", result["cargo_projects"])
+        self.assertNotIn("team/nested-web/node_modules", result["disposable_paths"])
+        self.assertIn("team/nested-web/.next", result["disposable_paths"])
+
+    def test_worktree_force_idle_days_removes_old_dirty_and_skips_recent_dirty(self):
+        wt_root = self.root / "wt-force"
+        wt_root.mkdir()
+        old_dirty = (wt_root / "old-dirty").resolve()
+        new_dirty = (wt_root / "new-dirty").resolve()
+        self.run_in_project("git", "worktree", "add", "-b", "wt-old-dirty", str(old_dirty))
+        self.run_in_project("git", "worktree", "add", "-b", "wt-new-dirty", str(new_dirty))
+        (old_dirty / "untracked.txt").write_text("stale")
+        (new_dirty / "untracked.txt").write_text("fresh")
+        old = time.time() - 10 * 86400
+        for item in old_dirty.rglob("*"):
+            if not item.is_symlink():
+                os.utime(item, (old, old))
+        os.utime(old_dirty, (old, old))
+        settings = {"worktree_cleanup": {"enabled": True, "roots": [str(wt_root)], "force_idle_days": 7}}
+        with patch.object(guard, "lsof_cwd_snapshot", return_value=b""), \
+                patch.object(guard, "free_bytes", side_effect=lambda _: (
+                    30 if old_dirty.exists() else 45) * guard.GIB):
+            result = guard.recover(
+                self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False, [], data=settings
+            )
+        self.assertFalse(old_dirty.exists())
+        self.assertTrue(new_dirty.exists())
+        self.assertIn(f"Removed worktree {old_dirty}", result)
+        self.assertIn(f"Skipped worktree {new_dirty}: modified in the past 7 days", result)
+
 
 if __name__ == "__main__":
     unittest.main()

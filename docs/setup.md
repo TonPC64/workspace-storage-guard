@@ -35,7 +35,7 @@ To enable workspace cleanup, install Git and add exact paths relative to `worksp
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `hook_mode` | `"advisory"` | Schedules background cleanup when space is low and lets the tool call proceed. Use `"enforce"` to make pre-tool hooks wait for recovery and block the call if recovery fails. Config errors let the call proceed in either mode. |
-| `worktree_cleanup` | `{"enabled": false, "roots": []}` | Opts in to non-forced `git worktree remove` for clean, unlocked, idle linked worktrees. When `roots` is empty, scans `$CODEX_HOME/worktrees` (`~/.codex/worktrees`) and `<workspace>/*/.claude/worktrees`. |
+| `worktree_cleanup` | `{"enabled": false, "roots": [], "force_idle_days": null}` | Opts in to non-forced `git worktree remove` for clean, unlocked, idle linked worktrees. When `roots` is empty, scans `$CODEX_HOME/worktrees` (`~/.codex/worktrees`) and `<workspace>/*/.claude/worktrees`. Set `force_idle_days` (positive integer) to allow `git worktree remove --force` on dirty/ignored worktrees idle for that many days while still protecting locked, in-use, and unreferenced detached checkouts. |
 | `cache_cleanup` | `[]` | Lists global developer caches to clean after workspace cleanup, in the order given. |
 | `containers.enabled` | `false` | Adds local container storage to status and allows cleanup of dangling images under disk pressure. Docker-compatible engines also prune unused build cache. |
 | `containers.runtime` | `"docker"` | Uses the active local Docker context. Set to `"podman"` to use the native Podman CLI. |
