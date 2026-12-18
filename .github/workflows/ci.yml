@@ -47,3 +47,21 @@ jobs:
           uv run --no-project --python '${{ matrix.python }}' --with-requirements requirements-mcp.txt python -c 'import mcp, mcp_types'
       - name: Run unit and MCP tests
         run: uv run --no-project --python '${{ matrix.python }}' --with-requirements requirements-mcp.txt python -m unittest -v
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+      - name: Check Rust desktop app
+        run: cargo check --manifest-path desktop/Cargo.toml
