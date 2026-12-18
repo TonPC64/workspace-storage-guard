@@ -1008,6 +1008,107 @@ class StorageGuardTest(unittest.TestCase):
             )
         self.assertIn("Cleaned example/generated (+8.0 MiB).", result)
 
+    def test_go_modcache_requires_pkg_mod_under_home(self):
+        fake_home = (self.root / "home").resolve()
+        modcache = fake_home / "go/pkg/mod"
+        outside = (self.root / "outside/pkg/mod").resolve()
+        modcache.mkdir(parents=True)
+        outside.mkdir(parents=True)
+        with patch.object(guard.Path, "home", return_value=fake_home):
+            with patch.object(guard, "run_local", return_value=str(modcache)):
+                self.assertEqual(guard.resolve_go_modcache("/bin/go", time.monotonic() + 10, fake_home, {}), modcache)
+            with patch.object(guard, "run_local", return_value=str(outside)):
+                with self.assertRaises(guard.GuardError):
+                    guard.resolve_go_modcache("/bin/go", time.monotonic() + 10, fake_home, {})
+
+    def test_directory_cache_cleanup_removes_contents_and_respects_active_work(self):
+        cache_root = self.root / "caches"
+        pw = cache_root / "ms-playwright"
+        pw.mkdir(parents=True)
+        (pw / "chromium").write_text("cached")
+        with patch.object(guard, "user_cache_root", return_value=cache_root), \
+                patch.object(guard, "check_active_work", side_effect=guard.GuardError("Active playwright work")):
+            preview = guard.preview_cache("playwright", self.root.stat().st_dev, time.monotonic() + 10)
+            self.assertIn("Skipped cache playwright", preview)
+            self.assertTrue((pw / "chromium").exists())
+        with patch.object(guard, "user_cache_root", return_value=cache_root), \
+                patch.object(guard, "check_active_work", return_value=None):
+            cleaned = guard.clean_cache("playwright", self.root.stat().st_dev, time.monotonic() + 10)
+            self.assertTrue(cleaned)
+            self.assertTrue(pw.is_dir())
+            self.assertFalse((pw / "chromium").exists())
+
+    def test_scan_summarizes_ignored_repo_outputs_and_ai_worktrees(self):
+        ignored_dir = self.project / "node_modules"
+        ignored_dir.mkdir()
+        (self.project / ".gitignore").write_text("node_modules/\n")
+        codex_home = self.root / "codex"
+        wt_root = codex_home / "worktrees"
+        wt_root.mkdir(parents=True)
+        wt = wt_root / "session-1"
+        self.run_in_project("git", "worktree", "add", "-b", "wt-scan", str(wt))
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}), \
+                patch.object(guard, "directory_bytes", return_value=3 * guard.GIB):
+            result = guard.scan(self.root, depth=1)
+        self.assertIn("Git repositories with ignored build/dependency output:", result)
+        self.assertIn("example: 3.0 GiB (node_modules 3.0 GiB)", result)
+        self.assertIn("AI worktrees (oldest first):", result)
+        self.assertIn(str(wt), result)
+
+    def test_worktree_cleanup_removes_clean_idle_worktree_and_skips_dirty(self):
+        wt_root = self.root / "wt-root"
+        wt_root.mkdir()
+        clean_wt = (wt_root / "clean").resolve()
+        dirty_wt = (wt_root / "dirty").resolve()
+        self.run_in_project("git", "worktree", "add", "-b", "wt-clean", str(clean_wt))
+        self.run_in_project("git", "worktree", "add", "-b", "wt-dirty", str(dirty_wt))
+        (dirty_wt / "untracked.txt").write_text("dirty")
+        old = time.time() - 2 * 86400
+        for item in clean_wt.rglob("*"):
+            if not item.is_symlink():
+                os.utime(item, (old, old))
+        os.utime(clean_wt, (old, old))
+        settings = {"worktree_cleanup": {"enabled": True, "roots": [str(wt_root)]}}
+        with patch.object(guard, "lsof_cwd_snapshot", return_value=b""), \
+                patch.object(guard, "free_bytes", side_effect=lambda _: (
+                    30 if clean_wt.exists() else 45) * guard.GIB):
+            result = guard.recover(
+                self.config, self.root, 40 * guard.GIB, 60 * guard.GIB, [], None, False, [], data=settings
+            )
+        self.assertFalse(clean_wt.exists())
+        self.assertTrue(dirty_wt.exists())
+        self.assertIn(f"Removed worktree {clean_wt}", result)
+        self.assertIn(f"Skipped worktree {dirty_wt}: contains local changes", result)
+
+    def test_container_prune_test_images_skips_recent_and_removes_stale(self):
+        images_output = "\n".join([
+            "pre-commit-integration-old-test:latest\t2 days ago",
+            "pre-commit-integration-new-test:latest\t3 hours ago",
+            "my-app:latest\t2 weeks ago",
+        ])
+        calls = []
+
+        def fake_run_container(command, *args, **kwargs):
+            calls.append(command)
+            if command[1:3] == ["images", "--format"]:
+                return images_output
+            return ""
+
+        with patch.object(guard, "local_container_runtime", return_value=(["docker"], None, "Docker Desktop")), \
+                patch.object(guard, "check_active_work", return_value=None), \
+                patch.object(guard, "container_data_root", return_value="/var/lib/docker"), \
+                patch.object(guard, "container_disk_usage", return_value=""), \
+                patch.object(guard, "free_bytes", return_value=30 * guard.GIB), \
+                patch.object(guard, "run_container", side_effect=fake_run_container):
+            failures = guard.clean_containers(
+                self.root, 60 * guard.GIB,
+                {"enabled": True, "runtime": "docker", "prune_test_images": True},
+                time.monotonic() + 30,
+            )
+        self.assertEqual(failures, [])
+        self.assertIn(["docker", "image", "rm", "pre-commit-integration-old-test:latest"], calls)
+        self.assertFalse(any("pre-commit-integration-new-test:latest" in c for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

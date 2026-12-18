@@ -35,10 +35,12 @@ To enable workspace cleanup, install Git and add exact paths relative to `worksp
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `hook_mode` | `"advisory"` | Schedules background cleanup when space is low and lets the tool call proceed. Use `"enforce"` to make pre-tool hooks wait for recovery and block the call if recovery fails. Config errors let the call proceed in either mode. |
+| `worktree_cleanup` | `{"enabled": false, "roots": []}` | Opts in to non-forced `git worktree remove` for clean, unlocked, idle linked worktrees. When `roots` is empty, scans `$CODEX_HOME/worktrees` (`~/.codex/worktrees`) and `<workspace>/*/.claude/worktrees`. |
 | `cache_cleanup` | `[]` | Lists global developer caches to clean after workspace cleanup, in the order given. |
 | `containers.enabled` | `false` | Adds local container storage to status and allows cleanup of dangling images under disk pressure. Docker-compatible engines also prune unused build cache. |
 | `containers.runtime` | `"docker"` | Uses the active local Docker context. Set to `"podman"` to use the native Podman CLI. |
 | `containers.prune_stopped` | `false` | Also prunes stopped containers created more than 24 hours ago. This deletes their writable layers. |
+| `containers.prune_test_images` | `false` | Also removes `pre-commit-integration-*-test` images older than 24 hours that are not used by a container. |
 | `max_mem_used_pct` | `null` | Set an integer from 1 to 100 to warn when memory use exceeds that percentage. The guard reports the five largest processes by resident memory. |
 | `notify` | `false` | Sends desktop notifications with cleanup results for manual restores, background cleanup, and enforcing hooks, and warnings for low disk space or high memory use. Results can include local paths and error details. Requires a graphical user session and `notify-send` on Linux. |
 | `notify_cooldown_min` | `30` | Minimum time between background and enforcing hook notifications; manual restore notifications are not rate-limited. |

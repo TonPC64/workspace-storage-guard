@@ -5,8 +5,9 @@
   "cargo_projects": ["my-rust-project"],
   "disposable_paths": ["my-web-app/.next", "my-web-app/node_modules", "my-swift-project/.build"],
   "hook_mode": "advisory",
+  "worktree_cleanup": {"enabled": false, "roots": []},
   "cache_cleanup": [],
-  "containers": {"enabled": false, "runtime": "docker", "prune_stopped": false},
+  "containers": {"enabled": false, "runtime": "docker", "prune_stopped": false, "prune_test_images": false},
   "max_mem_used_pct": null,
   "notify": false,
   "notify_cooldown_min": 30
