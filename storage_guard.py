@@ -754,7 +754,8 @@ def clean_cache(name, filesystem, deadline):
                 return False
         # shortcut: work can start after this check, coordinate processes if this becomes frequent.
         check_active_work(name, deadline)
-        run_local([executable, *args], deadline, limit=30, cwd=cwd, env=env)
+        limit = 120 if name == "go-modules" else 30
+        run_local([executable, *args], deadline, limit=limit, cwd=cwd, env=env)
         return True
 
     if name in DIRECTORY_CACHES:
