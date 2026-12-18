@@ -43,7 +43,7 @@ Install `uv`, create your local config, and register the MCP server in **Codex**
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
-	--default-index https://pypi.org/simple workspace-storage-guard@0.5.10
+	--default-index https://pypi.org/simple workspace-storage-guard@0.5.11
 ```
 
 Start a fresh agent session and ask:
@@ -52,7 +52,7 @@ Start a fresh agent session and ask:
 For terminal commands (`storage-guard status`, `storage-guard scan`, `storage-guard suggest`), agent hooks, or the 5-minute macOS LaunchAgent, install the persistent CLI:
 
 ```sh
-uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.10'
+uv tool install --default-index https://pypi.org/simple 'workspace-storage-guard==0.5.11'
 storage-guard suggest   # auto-discover cargo_projects & disposable_paths for your config
 ```
 
