@@ -157,6 +157,65 @@ fn make_window_icon() -> Option<egui::IconData> {
 }
 
 #[cfg(target_os = "macos")]
+static SHOULD_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn install_macos_quit_interceptor() {
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+    use std::sync::{Once, atomic::Ordering};
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        extern "C-unwind" fn should_terminate(
+            _this: *mut AnyObject,
+            _sel: Sel,
+            _sender: *mut AnyObject,
+        ) -> usize {
+            if SHOULD_QUIT.load(Ordering::Acquire) {
+                return 1; // NSTerminateNow
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                let app = NSApplication::sharedApplication(mtm);
+                for win in app.windows().iter() {
+                    win.orderOut(None);
+                }
+                app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            }
+            0 // NSTerminateCancel
+        }
+
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            if let Some(delegate) = app.delegate() {
+                let delegate_obj: &AnyObject = objc2::runtime::ProtocolObject::as_ref(&*delegate);
+                let cls: &AnyClass = delegate_obj.class();
+                let sel = objc2::sel!(applicationShouldTerminate:);
+                let imp: Imp = unsafe {
+                    std::mem::transmute::<
+                        extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+                        Imp,
+                    >(should_terminate)
+                };
+                unsafe {
+                    let cls_ptr = (cls as *const AnyClass) as *mut AnyClass;
+                    objc2::ffi::class_replaceMethod(
+                        cls_ptr.cast(),
+                        sel,
+                        imp,
+                        c"Q@:@".as_ptr(),
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_macos_quit_interceptor() {}
+
+#[cfg(target_os = "macos")]
 fn set_macos_dock_visible(visible: bool) {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
     use objc2_foundation::MainThreadMarker;
@@ -165,6 +224,9 @@ fn set_macos_dock_visible(visible: bool) {
         let app = NSApplication::sharedApplication(mtm);
         if visible {
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            for win in app.windows().iter() {
+                win.makeKeyAndOrderFront(None);
+            }
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
         } else {
@@ -613,6 +675,8 @@ impl StorageGuardApp {
             }
             Some("quit") => {
                 self.quitting = true;
+                #[cfg(target_os = "macos")]
+                SHOULD_QUIT.store(true, std::sync::atomic::Ordering::Release);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -1178,6 +1242,7 @@ fn halftone_storage_gauge(ui: &mut egui::Ui, free_gib: f64, min_gib: f64, target
 
 impl eframe::App for StorageGuardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        install_macos_quit_interceptor();
         self.poll_tray_events(ctx);
         self.poll_results();
 
