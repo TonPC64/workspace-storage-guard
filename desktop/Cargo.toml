@@ -1,6 +1,6 @@
 [package]
 name = "workspace-storage-guard-desktop"
-version = "0.5.15"
+version = "0.5.16"
 edition = "2021"
 description = "Optional native Rust desktop & menu-bar UI for Workspace Storage Guard"
 license = "MIT"
