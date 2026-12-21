@@ -8,7 +8,7 @@
 
 Workspace Storage Guard is a local MCP server, CLI, and agent-hook guard for macOS and Linux that watches your disk, finds what is silently eating your SSD, and safely reclaims **10–50+ GiB** of rebuildable artifacts—**without interrupting active builds, dirty Git work, or running containers.**
 
-- **Built for AI-assisted coding:** Works out of the box with **Claude Code**, **Codex**, **GitHub Copilot CLI**, and **Hermes Agent** over MCP and pre-tool hooks.
+- **Built for AI-assisted coding:** Works out of the box with **Claude Code**, **Codex**, **GitHub Copilot CLI**, **Hermes Agent**, and **Antigravity (`agy`)** over MCP and lifecycle hooks.
 - **Zero-guesswork safety:** Checks `git`, `lsof`, `pgrep`, symlinks, filesystem boundaries, and 24-hour idle windows before touching a single file—and lets you preview every decision with `--dry-run`.
 - **Clears what actually piles up:** Reclaims Cargo `target/debug`, `node_modules`, `.next`, `.build`, Go build/module caches, `uv`/`pip`/`npm`/`pnpm`/Homebrew/Playwright/linter caches, Codex & Claude desktop caches, stale AI Git worktrees, Xcode `DerivedData`/simulators/unused runtimes, and Docker/Podman/Kiri/Rancher/Colima bloat.
 
@@ -39,7 +39,7 @@ The minimum (`min_free_gib`) triggers normal cleanup, and the target (`target_fr
 
 ## 30-second quick start
 
-Install `uv`, create your local config, and register the MCP server in **Codex**, **Claude Code**, **GitHub Copilot CLI**, or **Hermes Agent**. [Full setup guide](docs/setup.md)
+Install `uv`, create your local config, and register the MCP server in **Codex**, **Claude Code**, **GitHub Copilot CLI**, **Hermes Agent**, or **Antigravity (`agy`)**. [Full setup guide](docs/setup.md)
 
 ```sh
 codex mcp add workspace-storage-guard -- "$(command -v uvx)" \
