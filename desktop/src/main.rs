@@ -11,6 +11,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const TRAY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
 
 // Vintage 80s Comic Book Design Tokens
@@ -128,6 +129,7 @@ struct StorageGuardApp {
     cleaning_started_at: Option<std::time::Instant>,
     clean_free_before_gib: Option<f64>,
     clean_report: Option<CleanReport>,
+    last_auto_refresh: std::time::Instant,
     quitting: bool,
     logo_texture: Option<TextureHandle>,
     tray_state: Option<TrayState>,
@@ -143,8 +145,28 @@ fn load_icon_rgba(target_size: u32) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba.into_raw(), target_size, target_size))
 }
 
+fn make_status_dot_icon(rgb: (u8, u8, u8)) -> Result<Icon, String> {
+    let size: u32 = 32;
+    let center = (size as f32 - 1.0) / 2.0;
+    let radius = 10.5_f32;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha = ((radius + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
+            rgba.push(rgb.0);
+            rgba.push(rgb.1);
+            rgba.push(rgb.2);
+            rgba.push((alpha * 255.0).round() as u8);
+        }
+    }
+    Icon::from_rgba(rgba, size, size).map_err(|e| e.to_string())
+}
+
 fn make_tray_icon() -> Result<Icon, String> {
-    Icon::from_rgba(vec![0, 0, 0, 0], 1, 1).map_err(|e| e.to_string())
+    make_status_dot_icon((148, 163, 184))
 }
 
 fn make_window_icon() -> Option<egui::IconData> {
@@ -273,7 +295,7 @@ fn build_tray() -> Option<TrayState> {
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Workspace Storage Guard")
-        .with_title("🛡️ WSG")
+        .with_title("WSG")
         .with_icon(icon)
         .build()
         .ok()?;
@@ -445,6 +467,7 @@ impl StorageGuardApp {
             cleaning_started_at: None,
             clean_free_before_gib: None,
             clean_report: None,
+            last_auto_refresh: std::time::Instant::now(),
             quitting: false,
             logo_texture,
             tray_state,
@@ -531,14 +554,15 @@ impl StorageGuardApp {
     fn update_tray(&self) {
         if let (Some(tray_state), Some(st)) = (&self.tray_state, &self.status) {
             let free_gib = st.free_bytes as f64 / GIB;
-            let emoji = if st.free_bytes >= st.min_free_bytes {
-                "🟢"
+            let rgb = if st.free_bytes >= st.min_free_bytes {
+                (34, 197, 94)
             } else {
-                "🔴"
+                (239, 68, 68)
             };
-            tray_state
-                .tray
-                .set_title(Some(format!("{emoji} {free_gib:.1}G")));
+            if let Ok(icon) = make_status_dot_icon(rgb) {
+                let _ = tray_state.tray.set_icon(Some(icon));
+            }
+            tray_state.tray.set_title(Some(format!("{free_gib:.1}G")));
         }
     }
 
@@ -1289,6 +1313,12 @@ impl eframe::App for StorageGuardApp {
         install_macos_quit_interceptor();
         self.poll_tray_events(ctx);
         self.poll_results();
+
+        if self.last_auto_refresh.elapsed() >= TRAY_REFRESH_INTERVAL && !self.busy {
+            self.last_auto_refresh = std::time::Instant::now();
+            self.run_command(TaskKind::Status, &["status"]);
+        }
+        ctx.request_repaint_after(TRAY_REFRESH_INTERVAL);
 
         if self.tray_state.is_some()
             && !self.quitting
