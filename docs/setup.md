@@ -91,6 +91,7 @@ Run `command -v uvx` to get the executable's absolute path. Find the existing `w
 | Claude Code | `~/.claude.json` | `mcpServers.workspace-storage-guard` |
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` | `mcpServers.workspace-storage-guard` |
 | Codex | `~/.codex/config.toml` | `[mcp_servers.workspace-storage-guard]` |
+| Antigravity (`agy`) | `~/.gemini/config/mcp_config.json` | `mcpServers.workspace-storage-guard` |
 
 Set `command` to the absolute `uvx` path. Use the following arguments and keep your existing config path, tool selection, and timeouts. You can omit `--config` and its value when the client uses the default config location.
 
@@ -132,7 +133,7 @@ Use the persistent CLI installation for hooks. Replace `/absolute/path/to/guard-
 
 Advisory hooks check free space at most every ten seconds per event. When space is low, a hook requests detached cleanup and returns immediately. It tells the agent to continue work that needs little space and check storage before large downloads, builds, or installs. If recovery fails, it reports the reason and suggests retrying normal recovery only after the conditions change. The session-start hooks report disk and optional memory status when a session starts. Enforcement applies to pre-tool hooks and can wait up to four minutes for cleanup.
 
-After hook-requested background cleanup, the next supported hook sends its result to the agent once, including skipped actions and errors, even during the check cooldown. Claude and Codex receive it at session start or pre-tool use, Copilot at session start or post-tool use, and Hermes at the model hook. A result expires after one hour and is limited to 8 KiB. Sessions for the same client with configs in the same directory share one pending result; another session can receive it, and a newer result can replace it. Results can contain local paths and errors that may be sent to the model provider. Scheduled background checks do not send results to agent hooks, and a background check that does no cleanup produces no result.
+After hook-requested background cleanup, the next supported hook sends its result to the agent once, including skipped actions and errors, even during the check cooldown. Claude and Codex receive it at session start or pre-tool use, Copilot at session start or post-tool use, Hermes at the model hook, and Antigravity at session start or `PreInvocation`. A result expires after one hour and is limited to 8 KiB. Sessions for the same client with configs in the same directory share one pending result; another session can receive it, and a newer result can replace it. Results can contain local paths and errors that may be sent to the model provider. Scheduled background checks do not send results to agent hooks, and a background check that does no cleanup produces no result.
 
 ### Hermes Agent
 
@@ -194,6 +195,43 @@ Merge into `~/.codex/hooks.json`. In a new Codex session, open `/hooks`, review 
     "PreToolUse": [{
       "hooks": [{"type": "command", "command": "'/absolute/path/to/guard-python' -I -m storage_guard hook codex", "timeout": 300}]
     }]
+  }
+}
+```
+
+### Antigravity (`agy`)
+
+Merge into `~/.gemini/config/hooks.json` (global) or `.agents/hooks.json` (workspace) and start a fresh session. `SessionStart` and `PreInvocation` inject status, warnings, and background recovery results as system messages. `PreToolUse` requests background cleanup in advisory mode and returns `{"decision": "deny", "reason": "..."}` if recovery fails in `"hook_mode": "enforce"`. Note that `PreInvocation` runs before each model call; the guard throttles checks to once every ten seconds.
+
+```json
+{
+  "workspace-storage-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "'/absolute/path/to/guard-python' -I -m storage_guard hook antigravity --event session-start",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "'/absolute/path/to/guard-python' -I -m storage_guard hook antigravity --event model",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'/absolute/path/to/guard-python' -I -m storage_guard hook antigravity",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
   }
 }
 ```

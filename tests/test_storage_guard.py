@@ -226,13 +226,18 @@ class StorageGuardTest(unittest.TestCase):
         self.assertEqual(before, self.run_in_project("git", "status", "--porcelain").stdout)
 
     def test_hook_denial_formats(self):
-        for client in ("claude", "codex", "hermes", "copilot"):
+        for client in ("claude", "codex", "hermes", "copilot", "antigravity"):
             with self.subTest(client=client), contextlib.redirect_stdout(io.StringIO()) as out, \
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 code = guard.reply("hook", client, True, "Low space")
                 if client == "copilot":
                     self.assertEqual(code, 0)
                     self.assertEqual(json.loads(out.getvalue())["permissionDecision"], "deny")
+                elif client == "antigravity":
+                    self.assertEqual(code, 0)
+                    payload = json.loads(out.getvalue())
+                    self.assertEqual(payload["decision"], "deny")
+                    self.assertEqual(payload["reason"], "Low space")
                 else:
                     self.assertEqual(code, 2)
                     self.assertEqual(err.getvalue().strip(), "Low space")
@@ -262,13 +267,30 @@ class StorageGuardTest(unittest.TestCase):
                     self.assertEqual(json.loads(reply.stdout)["permissionDecision"], "deny")
                 else:
                     self.assertEqual(reply.returncode, 2)
+        command = [sys.executable, str(Path(guard.__file__).resolve()),
+                   "--config", str(self.config), "hook", "antigravity"]
+        for payload in (
+            {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "workspace-storage-guard", "ToolName": "storage_status"}}},
+            {"toolCall": {"name": "mcp__workspace-storage-guard__scan_storage"}},
+        ):
+            reply = subprocess.run(command, input=json.dumps(payload), text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(reply.stdout), {})
+        reply = subprocess.run(
+            command,
+            input=json.dumps({"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "workspace-storage-guard", "ToolName": "other_tool"}}}),
+            text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(reply.stdout)["decision"], "deny")
 
     def test_invalid_config_does_not_deny_tool_calls(self):
-        for client in ("claude", "codex", "hermes", "copilot"):
+        for client in ("claude", "codex", "hermes", "copilot", "antigravity"):
             command = [sys.executable, str(Path(guard.__file__).resolve()),
                        "--config", str(self.config), "hook", client]
             result = subprocess.run(command, input="{}", text=True, capture_output=True, check=True)
-            self.assertEqual(result.stdout, "")
+            if client == "antigravity":
+                self.assertEqual(json.loads(result.stdout), {})
+            else:
+                self.assertEqual(result.stdout, "")
             self.assertIn("Workspace storage guard:", result.stderr)
 
     def test_advisory_hook_warns_and_starts_one_detached_cleanup(self):
@@ -298,7 +320,8 @@ class StorageGuardTest(unittest.TestCase):
         config = (self.root, 2 * guard.GIB, 3 * guard.GIB, [], None, [], {})
         cases = (("claude", "tool"), ("claude", "session-start"),
                  ("codex", "tool"), ("codex", "session-start"),
-                 ("copilot", "session-start"), ("copilot", "post-tool"), ("hermes", "model"))
+                 ("copilot", "session-start"), ("copilot", "post-tool"), ("hermes", "model"),
+                 ("antigravity", "session-start"), ("antigravity", "model"))
         for client, event in cases:
             for result in ("Cleaned output. Skipped cache: active work.", guard.GuardError("Still low")):
                 with self.subTest(client=client, event=event, result=result):
@@ -314,7 +337,10 @@ class StorageGuardTest(unittest.TestCase):
                             contextlib.redirect_stdout(out):
                         guard.advisory_hook(self.config, self.root, 2 * guard.GIB, 3 * guard.GIB, {}, event, client)
                     payload = json.loads(out.getvalue())
-                    context = payload.get("hookSpecificOutput", payload).get("additionalContext", payload.get("context"))
+                    if client == "antigravity":
+                        context = payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    else:
+                        context = payload.get("hookSpecificOutput", payload).get("additionalContext", payload.get("context"))
                     self.assertIn("Cleanup failed: Still low" if isinstance(result, Exception) else result, context)
                     if isinstance(result, Exception):
                         self.assertIn("Retry normal recovery when the reported conditions change", context)

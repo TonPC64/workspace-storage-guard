@@ -1752,9 +1752,14 @@ def reply(mode, client, error, message, *, json_output=False, json_data=None):
         if error and client == "copilot":
             print(json.dumps({"permissionDecision": "deny", "permissionDecisionReason": message}))
             return 0
+        if error and client == "antigravity":
+            print(json.dumps({"decision": "deny", "reason": message}))
+            return 0
         if error:
             print(message, file=sys.stderr)
             return 2
+        if client == "antigravity":
+            print("{}")
         return 0
     if message:
         print(message, file=sys.stderr if error else sys.stdout)
@@ -1768,6 +1773,8 @@ def status_summary(free, minimum, target):
 
 def hook_context(client, event, message):
     if not message:
+        if client == "antigravity":
+            print("{}")
         return
     if client in ("claude", "codex"):
         payload = {"hookEventName": "SessionStart" if event == "session-start" else "PreToolUse",
@@ -1777,6 +1784,10 @@ def hook_context(client, event, message):
         print(json.dumps({"additionalContext": message}))
     elif client == "hermes" and event == "model":
         print(json.dumps({"context": message}))
+    elif client == "antigravity" and event in ("session-start", "model"):
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": message}}]}))
+    elif client == "antigravity":
+        print("{}")
     else:
         print(message, file=sys.stderr)
 
@@ -1796,7 +1807,8 @@ def save_hook_result(path, client, result):
 def take_hook_result(path, client, event):
     supported = ((client in ("claude", "codex") and event in ("tool", "session-start"))
                  or (client == "copilot" and event in ("session-start", "post-tool"))
-                 or (client == "hermes" and event == "model"))
+                 or (client == "hermes" and event == "model")
+                 or (client == "antigravity" and event in ("session-start", "model")))
     if not supported:
         return ""
     with due(path.with_name(f"hook-result-{client}.lock"), 0) as fd:
@@ -1862,8 +1874,22 @@ def storage_tool_call(client):
         event = json.load(sys.stdin)
     except (ValueError, OSError, RecursionError):
         return False
+    if not isinstance(event, dict):
+        return False
+    if client == "antigravity":
+        call = event.get("toolCall")
+        if not isinstance(call, dict):
+            return False
+        name = call.get("name")
+        args = call.get("args")
+        if name == "call_mcp_tool" and isinstance(args, dict):
+            return args.get("ServerName") == MCP_SERVER and args.get("ToolName") in MCP_TOOLS
+        if not isinstance(name, str):
+            return False
+        server, _, tool = name.rpartition("__")
+        return tool in MCP_TOOLS and server in (f"mcp__{MCP_SERVER}", f"mcp__{MCP_SERVER.replace('-', '_')}")
     key = "toolName" if client == "copilot" else "tool_name"
-    name = event.get(key) if isinstance(event, dict) else None
+    name = event.get(key)
     if not isinstance(name, str):
         return False
     if client == "copilot":
@@ -1891,7 +1917,7 @@ def main():
     for mode in ("status", "test-notification", "scan-caches", "suggest"):
         commands.add_parser(mode)
     background_command = commands.add_parser("background")
-    background_command.add_argument("--hook-client", choices=("claude", "codex", "copilot", "hermes"),
+    background_command.add_argument("--hook-client", choices=("claude", "codex", "copilot", "hermes", "antigravity"),
                                     help=argparse.SUPPRESS)
     scan_command = commands.add_parser("scan")
     scan_command.add_argument("--depth", type=scan_depth, default=2,
@@ -1901,11 +1927,13 @@ def main():
     manual.add_argument("--dry-run", action="store_true",
                         help="preview eligible cleanup actions and skip reasons without deleting files")
     hook = commands.add_parser("hook")
-    hook.add_argument("client", choices=("claude", "codex", "copilot", "hermes"))
+    hook.add_argument("client", choices=("claude", "codex", "copilot", "hermes", "antigravity"))
     hook.add_argument("--event", choices=("tool", "session-start", "post-tool", "model"), default="tool")
     args = parser.parse_args()
     client = getattr(args, "client", None)
     if args.mode == "hook" and args.event == "tool" and storage_tool_call(client):
+        if client == "antigravity":
+            print("{}")
         return 0
     path = args.config.expanduser().absolute()
     enforce = False
@@ -1979,6 +2007,8 @@ def main():
     except (GuardError, KeyError, OSError, RecursionError, TypeError, ValueError, subprocess.SubprocessError) as err:
         if args.mode == "hook" and not enforce:
             print(f"Workspace storage guard: {err}", file=sys.stderr)
+            if client == "antigravity":
+                print("{}")
             return 0
         return reply(args.mode, client, True, f"Workspace storage guard: {err}",
                      json_output=args.json, json_data=json_data)
