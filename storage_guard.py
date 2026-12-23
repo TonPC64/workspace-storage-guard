@@ -36,7 +36,8 @@ CACHE_COMMANDS = {
 ACTIVE_WORK = {
     "go-build": r"(?:\S*/)?go\s+(?:build|test|run|install|vet|generate)(?:\s|$)",
     "go-modules": r"(?:\S*/)?go\s+(?:build|test|run|install|vet|generate|mod|get)(?:\s|$)",
-    "uv": r"(?:\S*/)?(?:uv|uvx)(?:\s|$)",
+    "uv": (r"(?:\S*/)?uv\s+(?:pip|sync|lock|add|remove|build|export|tree|"
+           r"cache\s+clean|python\s+install|tool\s+install|tool\s+upgrade)(?:\s|$)"),
     "npm": r"(?:(?:\S*/)?node\s+)?(?:\S*/)?npm(?:-cli\.js)?\s+(?:install|i|ci|add|update)(?:\s|$)",
     "pnpm-store": r"(?:(?:\S*/)?node\s+)?(?:\S*/)?pnpm(?:\.cjs)?\s+(?:install|i|ci|add|update)(?:\s|$)",
     "playwright": r"(?:\S*/)?playwright(?:\s|$)",
@@ -700,6 +701,13 @@ def scan_caches(deadline):
     claude_projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser() / "projects"
     if claude_projects.is_dir():
         paths["claude-projects"] = claude_projects
+    copilot_sessions = Path(os.environ.get("COPILOT_HOME") or home / ".copilot").expanduser() / "session-state"
+    if copilot_sessions.is_dir():
+        paths["copilot-sessions"] = copilot_sessions
+    wsg_cache = (home / "Library/Caches/workspace-storage-guard" if sys.platform == "darwin"
+                 else user_cache_root(home) / "workspace-storage-guard")
+    if wsg_cache.is_dir():
+        paths["wsg-self-cache"] = wsg_cache
     if sys.platform == "darwin":
         paths["xcode-derived-data"] = home / "Library/Developer/Xcode/DerivedData"
         sim_caches = home / "Library/Developer/CoreSimulator/Caches"
@@ -780,6 +788,32 @@ def scan_caches(deadline):
     for group_item in group_futures:
         if group_item is not None:
             sizes.append(group_item)
+
+    extra_groups = {
+        "asdf-go-mod-caches": sorted(home.glob(".asdf/installs/golang/*/packages/pkg/mod")),
+        "litellm-backups": [
+            path for path in (
+                home / ".config/litellm/backups",
+                *sorted(home.glob(".config/litellm/*/backups")),
+            ) if path.is_dir()
+        ],
+    }
+    for extra_name, extra_paths in extra_groups.items():
+        existing = [p for p in extra_paths if p.is_dir()]
+        if not existing:
+            continue
+        total = 0
+        measured = False
+        for path in existing:
+            try:
+                size = directory_bytes(path.resolve(), deadline)
+                if size is not None:
+                    total += size
+                    measured = True
+            except (GuardError, OSError, RuntimeError):
+                pass
+        if measured:
+            sizes.append((total, extra_name, ", ".join(str(p) for p in existing)))
 
     lines = ["Developer cache disk usage (sizes are not necessarily reclaimable):"]
     lines.extend(f"- {name}: {format_bytes(size)} ({path})" for size, name, path in sorted(sizes, reverse=True))
@@ -905,6 +939,18 @@ def inspect_directory_cache(name, filesystem, deadline, ps_snapshot=None):
     if not existing:
         return [], f"{name} cache directory does not exist"
     return existing, None
+
+
+def format_cache_error(name, details):
+    text = (details or "").strip()
+    if name == "homebrew" and ("Could not cleanup old kegs!" in text or "Fix your permissions on:" in text):
+        marker = text.rfind("Error:")
+        snippet = text[marker:].strip() if marker != -1 else text[-400:]
+        return f"{snippet[:400]} (hint: fix ownership with sudo chown -R and re-run brew cleanup)"
+    marker = text.rfind("Error:")
+    if marker != -1:
+        return text[marker:].strip()[:400]
+    return text[-400:]
 
 
 def clean_cache(name, filesystem, deadline):
@@ -1717,7 +1763,7 @@ def recover(path, workspace, minimum, target, projects, cargo, background, gener
                     actions.append(f"Cleaned cache {name}{reclaimed_suffix(step_before, free_bytes(workspace))}.")
             except (GuardError, OSError, subprocess.SubprocessError) as error:
                 details = getattr(error, "stderr", None) or str(error)
-                notes.append(f"{name}: {details.strip()[-400:]}")
+                notes.append(f"{name}: {format_cache_error(name, details)}")
         containers = settings.get("containers", {})
         if containers.get("enabled") and free_bytes(workspace) < target and time.monotonic() < deadline:
             step_before = free_bytes(workspace)

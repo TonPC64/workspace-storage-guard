@@ -527,7 +527,7 @@ class StorageGuardTest(unittest.TestCase):
         filesystem = self.root.stat().st_dev
         commands = {
             "go-build": "/usr/local/bin/go build ./...",
-            "uv": "/usr/local/bin/uv tool uvx server",
+            "uv": "/usr/local/bin/uv pip install requests",
             "npm": "/usr/bin/node /usr/local/lib/npm-cli.js install",
             "pnpm-store": "/usr/bin/node /usr/local/bin/pnpm.cjs install",
         }
@@ -1211,6 +1211,47 @@ class StorageGuardTest(unittest.TestCase):
                 patch.object(guard, "check_active_work", return_value=None):
             self.assertTrue(guard.clean_cache("claude-desktop", fake_home.stat().st_dev, time.monotonic() + 10))
             self.assertFalse((claude_cache / "entry").exists())
+
+    def test_uv_active_check_ignores_long_lived_mcp_servers(self):
+        deadline = time.monotonic() + 30
+        long_lived = "\n".join([
+            "/Users/me/.local/bin/uv tool uvx workspace-storage-guard@0.5.16",
+            "uv run --directory /repo mcp-a2a-bridge",
+        ])
+        with patch.object(guard.subprocess, "run", return_value=
+                          subprocess.CompletedProcess(["ps"], 0, stdout=long_lived)):
+            guard.check_active_work("uv", deadline)
+        with patch.object(guard.subprocess, "run", return_value=
+                          subprocess.CompletedProcess(["ps"], 0, stdout="/Users/me/.local/bin/uv sync")):
+            with self.assertRaisesRegex(guard.GuardError, "Active uv work is running"):
+                guard.check_active_work("uv", deadline)
+
+    def test_format_cache_error_extracts_homebrew_permission_hint(self):
+        stderr = (
+            "Warning: Calling `postflight` is deprecated!\n"
+            "  /opt/homebrew/Library/Taps/example/tap/Casks/foo.rb:43\n\n"
+            "Error: Could not cleanup old kegs! Fix your permissions on:\n"
+            "  /opt/homebrew/Cellar/python@3.14/3.14.3_1\n"
+        )
+        formatted = guard.format_cache_error("homebrew", stderr)
+        self.assertTrue(formatted.startswith("Error: Could not cleanup old kegs!"))
+        self.assertNotIn("postflight", formatted)
+        self.assertIn("sudo chown -R", formatted)
+
+    def test_scan_caches_reports_copilot_litellm_asdf_and_self_cache(self):
+        fake_home = (self.root / "home-extra").resolve()
+        (fake_home / ".copilot/session-state").mkdir(parents=True)
+        (fake_home / ".config/litellm/app/backups").mkdir(parents=True)
+        (fake_home / ".asdf/installs/golang/1.26.4/packages/pkg/mod").mkdir(parents=True)
+        (fake_home / "Library/Caches/workspace-storage-guard").mkdir(parents=True)
+        with patch.object(guard.sys, "platform", "darwin"), \
+                patch.object(guard.Path, "home", return_value=fake_home), \
+                patch.dict(os.environ, {"COPILOT_HOME": str(fake_home / ".copilot")}), \
+                patch.object(guard, "CACHE_SCAN_COMMANDS", {}), \
+                patch.object(guard, "directory_bytes", return_value=128 * guard.MIB):
+            scan_out = guard.scan_caches(time.monotonic() + 10)
+        for label in ("copilot-sessions:", "litellm-backups:", "asdf-go-mod-caches:", "wsg-self-cache:"):
+            self.assertIn(label, scan_out)
 
     def test_suggest_config_finds_nested_repos_and_excludes_existing(self):
         nested = self.root / "team/nested-web"
