@@ -260,6 +260,31 @@ fn set_macos_dock_visible(visible: bool) {
 #[cfg(not(target_os = "macos"))]
 fn set_macos_dock_visible(_visible: bool) {}
 
+#[cfg(target_os = "linux")]
+fn init_linux_gtk() -> bool {
+    if gtk::is_initialized() {
+        return true;
+    }
+    gtk::init().is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn init_linux_gtk() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn pump_linux_gtk_events() {
+    if gtk::is_initialized() {
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pump_linux_gtk_events() {}
+
 fn show_desktop_window(ctx: &egui::Context) {
     set_macos_dock_visible(true);
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -267,6 +292,9 @@ fn show_desktop_window(ctx: &egui::Context) {
 }
 
 fn build_tray() -> Option<TrayState> {
+    if !init_linux_gtk() {
+        return None;
+    }
     let menu = Menu::new();
     let open_item = MenuItem::new("Open Window", true, None);
     let refresh_item = MenuItem::new("Refresh Status", true, None);
@@ -659,6 +687,7 @@ impl StorageGuardApp {
     }
 
     fn poll_tray_events(&mut self, ctx: &egui::Context) {
+        pump_linux_gtk_events();
         let mut action = None;
         if let Some(tray_state) = &self.tray_state {
             while let Ok(event) = self.tray_rx.try_recv() {
@@ -816,6 +845,8 @@ fn desktop_asset_name() -> Option<&'static str> {
         Some("workspace-storage-guard-desktop-macos-x86_64-unsigned.zip")
     } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
         Some("workspace-storage-guard-desktop-linux-x86_64.tar.gz")
+    } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
+        Some("workspace-storage-guard-desktop-linux-aarch64.tar.gz")
     } else {
         None
     }
