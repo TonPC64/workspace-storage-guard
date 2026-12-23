@@ -4419,6 +4419,7 @@ name = "workspace-storage-guard-desktop"
 version = "0.5.17"
 dependencies = [
  "eframe",
+ "gtk",
  "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
